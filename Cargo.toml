@@ -1,0 +1,108 @@
+[package]
+name          = "rsemu-usermode"
+version       = "0.1.0"
+edition       = "2024"
+# The floor rsemu holds to (its Cargo.toml says why); CI builds on it.
+rust-version  = "1.91"
+authors       = ["Karpeles Lab Inc."]
+license       = "MIT"
+description   = "Linux user-mode emulation for the rsemu emulator"
+repository    = "https://github.com/rsemu/rsemu-usermode"
+homepage      = "https://github.com/rsemu/rsemu"
+readme        = "README.md"
+keywords      = ["emulator", "emulation", "no_std"]
+categories    = ["emulators", "no-std"]
+# What ships is what a dependent compiles: `src/` and the files it
+# `include_str!`s. Tests, docs, scripts and CI stay in the repository, and so
+# do the in-tree unit-test files, which only `cfg(test)` declares.
+exclude = [
+    "/.github",
+    "/docs",
+    "/scripts",
+    "/tests",
+    "/fuzz",
+    "/benches",
+    "/CLAUDE.md",
+    "/release-plz.toml",
+    "/CHANGELOG.md",
+    "/src/**/tests.rs",
+    "/src/**/tests/",
+    "/src/**/tests_*.rs",
+    "/src/**/*tests.rs",
+    "/src/**/conformance.rs",
+    "/machines/tests",
+    "/src/proof.rs",
+]
+
+[dependencies]
+rsemu-core = { version = "0.1", default-features = false }
+
+[dev-dependencies]
+rsemu-cpu-riscv = { version = "0.1", features = ["cpu-riscv"] }
+rsemu-cpu-arm = { version = "0.1", features = ["cpu-arm-a64"] }
+
+[features]
+# `std` is a default feature, as in rsemu: `--no-default-features` is the
+# `no_std` build. A dependent names exactly the components it wants; every
+# component feature has the same name as in rsemu, and a name that belongs to
+# another rsemu crate is forwarded to it (docs/split/design.md §3).
+default = ["std", "usermode"]
+
+# The name `cpu-arm-a64`, which `rsemu-cpu-arm` owns: a flag here, because the code
+# here checks it; `rsemu-cpu-arm` turns it on in this crate where it depends on it.
+cpu-arm-a64 = []
+
+# The name `cpu-riscv`, which `rsemu-cpu-riscv` owns: a flag here, because the code
+# here checks it; `rsemu-cpu-riscv` turns it on in this crate where it depends on it.
+cpu-riscv = []
+
+# Pulls in `std`. Without it the crate is `no_std + alloc`, which CI builds on
+# every commit — the emulation core must never depend on `std` (ROADMAP.md §0).
+std = ["rsemu-core/std"]
+
+# Level-3 execution (src/usermode): running a program with no guest kernel
+# under it, `qemu-user`/gVisor-shaped (ROADMAP.md §2, phase 5b). The four
+# things a syscall kernel cannot build for itself and rsemu owns because they
+# are hardware: a memory map with no devices in it, a scheduling contract for
+# guest threads, virtual time that advances by executed ticks, and the
+# record/replay funnel every non-deterministic answer passes through. The
+# syscall exit itself is in `core::exec` and is never gated, because it is a
+# property of a core.
+#
+# Deliberately **not** here: a syscall table, file descriptors, errno, a
+# process model, an ELF loader. §2.1 puts those in `KarpelesLab/nixvm`, which
+# depends on this crate rather than being merged into it. Adds no dependencies
+# and is `no_std + alloc`, because the browser is a level-3 target too.
+#
+# That the four are *enough* is measured rather than asserted:
+# `src/usermode/proof.rs` is a `#[cfg(test)]` stand-in for that consumer — the
+# loader, the auxiliary vector, the syscall table, the process model and the
+# sandbox policy, written out longhand against the public API — and it runs
+# real statically linked Linux binaries on **two** architectures: a `hello
+# world` to exit 0, and a threaded program that spawns, contends an atomic,
+# joins and rendezvouses on a condition variable. It compiles against whichever
+# of `cpu-riscv` and `cpu-arm-a64` this build has, one or both. Nothing it
+# contains is compiled into a shipped build. `docs/system/usermode-abi.md`.
+usermode = []
+
+[lints.rust]
+# Scoped `#[allow(unsafe_code)]` only in the subsystems rsemu's CLAUDE.md lists.
+unsafe_code       = "deny"
+missing_docs      = "warn"
+unreachable_pub   = "warn"
+
+[lints.clippy]
+# Guest arithmetic wraps by definition, so the intent is spelled out at every
+# site rather than inherited from the build profile.
+arithmetic_side_effects = "allow"
+
+# See rsemu's Cargo.toml: full DWARF makes the test binaries enormous.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]

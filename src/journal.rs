@@ -484,7 +484,7 @@ impl Journal {
         let cursor = source.read_u64()? as usize;
         let encoded = source.read_bytes()?;
         let decoded = Journal::decode(encoded)?;
-        let entries = core::mem::take(&mut decoded.inner.lock().entries);
+        let entries = ::core::mem::take(&mut decoded.inner.lock().entries);
         if cursor > entries.len() {
             return Err(Error::State(alloc::format!(
                 "a replay cursor of {cursor} is past the {} recorded answer(s)",

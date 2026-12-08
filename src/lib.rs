@@ -148,10 +148,10 @@
 //! ```no_run
 //! use alloc::sync::Arc;
 //! # extern crate alloc;
-//! use rsemu::core::exec::{ExitMask, ExitReason, ExitingCore};
-//! use rsemu::usermode::{GuestClock, Prot, ThreadSet, UserMemory};
+//! use rsemu_core::exec::{ExitMask, ExitReason, ExitingCore};
+//! use rsemu_usermode::{GuestClock, Prot, ThreadSet, UserMemory};
 //!
-//! # fn demo(core: Arc<dyn ExitingCore>) -> rsemu::Result<()> {
+//! # fn demo(core: Arc<dyn ExitingCore>) -> rsemu_core::Result<()> {
 //! let mem = Arc::new(UserMemory::new(48));
 //! mem.map_at(0x1000, 0x1000, Prot::RX, "text")?;
 //!
@@ -170,6 +170,38 @@
 //! # Ok(())
 //! # }
 //! ```
+
+#![cfg(feature = "usermode")]
+#![cfg_attr(not(feature = "std"), no_std)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
+
+extern crate alloc;
+
+// Path-preserving imports (rsemu docs/split/design.md §1.1). The code here
+// moved out of the rsemu monolith and still names `crate::core::…`,
+// `crate::dev::…` and so on; these resolve those paths to the crates that
+// hold them now. Transitional: the paths can be rewritten to the direct form
+// at leisure.
+#[allow(unused_imports)]
+use crate as usermode;
+#[allow(unused_imports)]
+use rsemu_core as core;
+#[allow(unused_imports)]
+use rsemu_core::host;
+#[allow(unused_imports)]
+use rsemu_core::machine;
+#[allow(unused_imports)]
+pub(crate) mod cpu {
+    #[cfg(test)]
+    pub(crate) use rsemu_cpu_arm as arm;
+    #[cfg(test)]
+    pub(crate) use rsemu_cpu_riscv as riscv;
+}
+#[allow(unused_imports)]
+pub(crate) mod dev {
+    pub(crate) use rsemu_core::dev::*;
+    pub(crate) use rsemu_core::dt::fdt;
+}
 
 pub mod clock;
 pub mod journal;

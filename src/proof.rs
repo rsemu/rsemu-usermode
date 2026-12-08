@@ -140,7 +140,7 @@ use super::{
 
 /// What went wrong reading an image. A `String` because this is test
 /// scaffolding and the message is the whole value of the error.
-type LoadResult<T> = core::result::Result<T, String>;
+type LoadResult<T> = ::core::result::Result<T, String>;
 
 const ET_EXEC: u16 = 2;
 const ET_DYN: u16 = 3;
@@ -864,7 +864,7 @@ mod mm {
 /// know which register carries a syscall number and refuses to guess. This
 /// trait is the consumer's other half of the same seam — the ABI knowledge —
 /// and it lives here because §2.1 puts it here.
-trait Thread: Send + Sync + core::fmt::Debug {
+trait Thread: Send + Sync + ::core::fmt::Debug {
     /// The core the scheduler runs.
     fn core(&self) -> Arc<dyn ExitingCore>;
 
@@ -4878,7 +4878,7 @@ fn reservation_race(arch: &'static Arch) -> (u64, u64, u64) {
     a.extend((asm.li)(Asm::TMP, DATA));
     a.extend((asm.li)(2, A_WROTE));
     a.push((asm.lr)(0, Asm::TMP));
-    a.extend(core::iter::repeat_n(asm.nop, PAD));
+    a.extend(::core::iter::repeat_n(asm.nop, PAD));
     a.push((asm.sc)(1, 2, Asm::TMP));
     a.extend((asm.li)(3, DATA + 8));
     a.push((asm.st)(1, 3));
@@ -5976,7 +5976,7 @@ fn guest_root(name: &str) -> Stage {
             if path.is_dir() {
                 walk(&path, &guest, into);
             } else if let Ok(bytes) = std::fs::read(&path) {
-                *into = core::mem::take(into).with(&guest, bytes);
+                *into = ::core::mem::take(into).with(&guest, bytes);
             }
         }
     }
