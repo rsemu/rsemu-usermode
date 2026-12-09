@@ -1,5 +1,10 @@
 # rsemu-usermode
 
+[![CI](https://github.com/rsemu/rsemu-usermode/actions/workflows/ci.yml/badge.svg)](https://github.com/rsemu/rsemu-usermode/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/rsemu-usermode.svg)](https://crates.io/crates/rsemu-usermode)
+[![docs.rs](https://img.shields.io/docsrs/rsemu-usermode)](https://docs.rs/rsemu-usermode)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 Linux user-mode emulation for the rsemu emulator.
 
 Part of [rsemu](https://github.com/rsemu/rsemu), a multiplatform emulator in
