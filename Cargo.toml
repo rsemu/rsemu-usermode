@@ -35,12 +35,12 @@ exclude = [
 ]
 
 [dependencies]
-rsemu-core = { version = "0.1", default-features = false }
+rsemu-core = { version = "0.2", default-features = false }
 
 [dev-dependencies]
-rsemu-cpu-riscv = { version = "0.1", features = ["cpu-riscv"] }
-rsemu-cpu-x86 = { version = "0.1" }
-rsemu-cpu-arm = { version = "0.1", features = ["cpu-arm-a64", "cpu-arm-aprofile"] }
+rsemu-cpu-riscv = { version = "0.2", features = ["cpu-riscv"] }
+rsemu-cpu-x86 = { version = "0.2" }
+rsemu-cpu-arm = { version = "0.2", features = ["cpu-arm-a64", "cpu-arm-aprofile"] }
 
 [features]
 # `std` is a default feature, as in rsemu: `--no-default-features` is the
