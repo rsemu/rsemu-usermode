@@ -39,6 +39,7 @@ rsemu-core = { version = "0.1", default-features = false }
 
 [dev-dependencies]
 rsemu-cpu-riscv = { version = "0.1", features = ["cpu-riscv"] }
+rsemu-cpu-x86 = { version = "0.1" }
 rsemu-cpu-arm = { version = "0.1", features = ["cpu-arm-a64"] }
 
 [features]
@@ -59,6 +60,10 @@ cpu-arm-aprofile = []
 # The name `cpu-riscv`, which `rsemu-cpu-riscv` owns: a flag here, because the code
 # here checks it; `rsemu-cpu-riscv` turns it on in this crate where it depends on it.
 cpu-riscv = []
+
+# The name `cpu-x86`, which `rsemu-cpu-x86` owns: a flag here, because the code
+# here checks it; `rsemu-cpu-x86` turns it on in this crate where it depends on it.
+cpu-x86 = []
 
 # Pulls in `std`. Without it the crate is `no_std + alloc`, which CI builds on
 # every commit — the emulation core must never depend on `std` (ROADMAP.md §0).
@@ -82,11 +87,12 @@ std = ["rsemu-core/std"]
 # `src/usermode/proof.rs` is a `#[cfg(test)]` stand-in for that consumer — the
 # loader, the auxiliary vector, the syscall table, the process model and the
 # sandbox policy, written out longhand against the public API — and it runs
-# real statically linked Linux binaries on **two** architectures: a `hello
+# real statically linked Linux binaries on **three** architectures: a `hello
 # world` to exit 0, and a threaded program that spawns, contends an atomic,
 # joins and rendezvouses on a condition variable. It compiles against whichever
-# of `cpu-riscv` and `cpu-arm-a64` this build has, one or both. Nothing it
-# contains is compiled into a shipped build. `docs/system/usermode-abi.md`.
+# of `cpu-riscv`, `cpu-arm-a64` and `cpu-x86` this build has, any or all.
+# Nothing it contains is compiled into a shipped build.
+# `docs/system/usermode-abi.md`.
 usermode = []
 
 [lints.rust]

@@ -75,7 +75,7 @@
 //! core puts in the [`MemAttrs`] it carries:
 //! [`AccessPurpose::FETCH`](crate::core::space::AccessPurpose::FETCH) on a
 //! read, and `FlatLeaf::read` asks the mapping for `EXEC` rather than `READ`.
-//! Both 64-bit cores set it, which is both of the cores this consumer runs.
+//! Every core the proof consumer runs sets it — RISC-V, AArch64 and x86-64.
 //!
 //! Two things this layer already had are what made that a small change rather
 //! than a design: a permission change here is a *retopology*, so every block a
@@ -88,7 +88,7 @@
 //! unchanged. A `Prot::RX` range and a `Prot::READ` one are no longer
 //! indistinguishable to a guest, and
 //! `usermode::proof::a_fetch_from_a_mapping_that_forbids_execution_is_refused`
-//! is what says so — on both architectures, for an image that never asked to
+//! is what says so — on every architecture, for an image that never asked to
 //! be executable and for a page `mprotect`ed down under the program counter.
 
 use alloc::collections::BTreeMap;

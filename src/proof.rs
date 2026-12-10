@@ -927,6 +927,19 @@ mod nr {
     /// before it can answer — which is why every other constant here can be
     /// shared and this one is matched with a guard.
     pub(super) const RISCV_HWPROBE: u64 = 258;
+
+    /// Set on a number that is an architecture's own rather than
+    /// `asm-generic`'s — see [`Abi::generic`](super::Abi::generic). Above
+    /// every generic number and every native one, so a call that has no
+    /// generic meaning can neither alias one nor be mistaken for one in a
+    /// trace.
+    pub(super) const NATIVE: u64 = 1 << 32;
+
+    /// x86-64's `arch_prctl`, number 158 there and nothing at all in
+    /// `asm-generic`: how a libc on x86-64 sets `FS.base`, its thread
+    /// pointer, which the other architectures set with an ordinary
+    /// instruction.
+    pub(super) const X86_64_ARCH_PRCTL: u64 = NATIVE | 158;
 }
 
 /// `CLONE_*`, from the same header.
@@ -1189,6 +1202,7 @@ struct Reservation {
 
 /// Fixed 32-bit instruction words, little-endian, as RISC-V and AArch64 lay
 /// them out in memory.
+#[cfg(any(feature = "cpu-riscv", feature = "cpu-arm-a64"))]
 fn le32(code: &[u32]) -> Vec<u8> {
     code.iter().flat_map(|w| w.to_le_bytes()).collect()
 }
@@ -1265,6 +1279,11 @@ struct Abi {
     native: fn(nr: u64) -> u64,
     /// A call as the guest made it — the architecture's number and its six
     /// argument registers — as the `asm-generic` call that means the same.
+    ///
+    /// A number with no `asm-generic` meaning comes back as
+    /// [`nr::NATIVE`]` | nr`, so it can neither alias a generic number nor be
+    /// mistaken for one in a trace; the table matches the architecture's own
+    /// calls ([`nr::X86_64_ARCH_PRCTL`]) in that form.
     generic: fn(nr: u64, args: [u64; 6]) -> (u64, [u64; 6]),
     /// `struct stat`, as this architecture lays it out, for a file of `mode`
     /// and `size` with inode `ino`.
@@ -1276,6 +1295,12 @@ struct Abi {
 impl Abi {
     /// `asm-generic` itself: RISC-V, AArch64, and every architecture added
     /// since — LoongArch, ARC, C-SKY, Nios II, OpenRISC.
+    ///
+    /// Compiled with the architectures that use it, as are [`stat_bytes`] and
+    /// [`K_SIGACTION`] — an x86-only build has no use for any of the three,
+    /// and the per-feature sweep says so. An `asm-generic` architecture added
+    /// later joins this `cfg`.
+    #[cfg(any(feature = "cpu-riscv", feature = "cpu-arm-a64"))]
     const ASM_GENERIC: Abi = Abi {
         native: |nr| nr,
         generic: |nr, args| (nr, args),
@@ -1294,6 +1319,8 @@ const ARCHES: &[&Arch] = &[
     &riscv::ARCH,
     #[cfg(feature = "cpu-arm-a64")]
     &a64::ARCH,
+    #[cfg(feature = "cpu-x86")]
+    &x86_64::ARCH,
 ];
 
 /// `EM_RISCV`.
@@ -1827,6 +1854,644 @@ mod a64 {
     };
 }
 
+/// `EM_X86_64`.
+///
+/// Named for the same reason as [`EM_RISCV`]: the syscall table has one entry
+/// that is this architecture's alone — [`nr::X86_64_ARCH_PRCTL`].
+const EM_X86_64: u16 = 62;
+
+/// x86-64: `rax` carries the number, `rdi`, `rsi`, `rdx`, `r10`, `r8`, `r9`
+/// the arguments, `rax` the result, and `FS.base` is the thread pointer. The
+/// *System V AMD64 psABI*'s "Linux Kernel Conventions" (§A.2.1), and the
+/// first architecture here that is **not** `asm-generic`: its own numbers,
+/// its own `struct stat`, `clone`'s last two arguments the other way round,
+/// and the calls `asm-generic` dropped (`open`, `stat`, `poll`, …) still
+/// there and still used by `musl`. All of that is [`ABI`]; the table above
+/// never learns which architecture asked.
+///
+/// The core is put where a Linux kernel leaves a process (*Intel SDM*
+/// volume 3A §2.5 for `CR0`/`CR4`, §4.5 for the four-level walk, §5.2 for
+/// the 64-bit descriptors; *AMD64 APM* volume 2 §1.3 for long mode): CPL 3 in
+/// a 64-bit code segment, long mode active, SSE on, the x87 in its `FNINIT`
+/// state. Unlike the other two architectures, long mode cannot run with
+/// translation off, so there is a page table — see [`page_tables`].
+#[cfg(feature = "cpu-x86")]
+mod x86_64 {
+    use alloc::sync::Arc;
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    use crate::core::exec::{ExitMask, ExitingCore};
+    use crate::core::space::AddressSpace;
+    use crate::cpu::x86::isa::seg;
+    use crate::cpu::x86::paging::pte;
+    use crate::cpu::x86::prot::{SegReg, ar, cr0, cr4, efer};
+    use crate::cpu::x86::{Config, Features, Reg, X86, flags};
+
+    use super::{
+        Abi, Arch, Asm, Class, EM_X86_64, Elf, Endian, PAGE_SIZE, Prot, Thread, UserMemory, nr,
+    };
+
+    /// The hardware register a role maps onto: the psABI's argument order,
+    /// `rax` for the number, and `rbx` as a synthetic guest's scratch — not
+    /// `rcx` or `r11`, which a real `SYSCALL` overwrites.
+    const fn reg(role: u32) -> u8 {
+        match role {
+            0 => 7,  // rdi
+            1 => 6,  // rsi
+            2 => 2,  // rdx
+            3 => 10, // r10
+            4 => 8,  // r8
+            5 => 9,  // r9
+            Asm::NR => 0,
+            Asm::TMP => 3, // rbx
+            _ => panic!("no such role"),
+        }
+    }
+
+    /// A `REX` prefix: `W` for a 64-bit operand, and the high bit of the
+    /// ModRM `reg` and `rm` fields (*Intel SDM* volume 2 §2.2.1).
+    const fn rex(w: bool, reg: u8, rm: u8) -> u8 {
+        0x40 | ((w as u8) << 3) | ((reg >> 3) << 2) | (rm >> 3)
+    }
+
+    /// `opcode` with a ModRM naming `[base]` and register `r`, and whatever a
+    /// zero displacement off `base` needs: `rm = 100` means "a SIB byte
+    /// follows" and `mod = 00, rm = 101` means `RIP`-relative, so `rsp`/`r12`
+    /// take a SIB and `rbp`/`r13` an explicit `disp8` of zero (volume 2
+    /// §2.2.1.2, table 2-5).
+    fn mem_op(opcode: u8, r: u8, base: u8) -> Vec<u8> {
+        let mut c = vec![rex(true, r, base), opcode];
+        match base & 7 {
+            4 => c.extend([((r & 7) << 3) | 4, 0x24]),
+            5 => c.extend([0x40 | ((r & 7) << 3) | 5, 0]),
+            b => c.push(((r & 7) << 3) | b),
+        }
+        c
+    }
+
+    /// `mov r64, imm64` — `REX.W B8+r io`, always ten bytes.
+    fn li(role: u32, value: u64) -> Vec<u8> {
+        let r = reg(role);
+        let mut c = vec![rex(true, 0, r), 0xb8 + (r & 7)];
+        c.extend(value.to_le_bytes());
+        c
+    }
+
+    /// `mov r64, [base]` — `REX.W 8B /r`.
+    fn ld(dst: u32, base: u32) -> Vec<u8> {
+        mem_op(0x8b, reg(dst), reg(base))
+    }
+
+    /// `mov [base], r64` — `REX.W 89 /r`.
+    fn st(src: u32, base: u32) -> Vec<u8> {
+        mem_op(0x89, reg(src), reg(base))
+    }
+
+    /// `jmp r64` — `FF /4` with a register operand. Near jumps are 64-bit in
+    /// 64-bit mode without a `REX.W`, so the prefix is only for `r8`-`r15`.
+    fn jr(to: u32) -> Vec<u8> {
+        let r = reg(to);
+        let modrm = 0xc0 | (4 << 3) | (r & 7);
+        if r >= 8 {
+            vec![rex(false, 0, r), 0xff, modrm]
+        } else {
+            vec![0xff, modrm]
+        }
+    }
+
+    /// `cvtsi2sd xmm0, r64` then `cvttsd2si r64, xmm0` — `F2 REX.W 0F 2A /r`
+    /// and `F2 REX.W 0F 2C /r`: an integer out through SSE2 and back,
+    /// truncating, unchanged. `#UD` unless `CR0.EM` is clear and `CR4.OSFXSR`
+    /// set, which is the question.
+    fn fpu(role: u32) -> Vec<u8> {
+        let r = reg(role);
+        vec![
+            0xf2,
+            rex(true, 0, r),
+            0x0f,
+            0x2a,
+            0xc0 | (r & 7),
+            0xf2,
+            rex(true, r, 0),
+            0x0f,
+            0x2c,
+            0xc0 | ((r & 7) << 3),
+        ]
+    }
+
+    /// `nop`.
+    const NOP: [u8; 1] = [0x90];
+
+    /// `syscall` — `0F 05`.
+    const SYSCALL: [u8; 2] = [0x0f, 0x05];
+
+    /// The part: the x86-64 baseline, which is what an
+    /// `x86_64-unknown-linux-*` toolchain targets by default.
+    const FEATURES: Features = Features::X86_64;
+
+    /// `AT_HWCAP`, which on x86 is `CPUID.01H:EDX` verbatim, built from the
+    /// same [`Features`] the core answers `CPUID` from — so the two cannot
+    /// disagree. glibc and musl both ask `CPUID` directly and read none of
+    /// it, but a guest that does is asking the same question.
+    ///
+    /// `APIC` (bit 9) is clear because no local interrupt controller is
+    /// wired to a level-3 core, which is what the core's own `CPUID` says.
+    const HWCAP: u64 = {
+        let f = FEATURES;
+        let mut edx = 0u64;
+        if f.fpu {
+            edx |= 1 << 0;
+        }
+        if f.pse {
+            edx |= 1 << 3;
+        }
+        if f.msr {
+            edx |= (1 << 4) | (1 << 5); // TSC, MSR
+        }
+        if f.pae {
+            edx |= 1 << 6;
+        }
+        if f.cx8 {
+            edx |= 1 << 8;
+        }
+        if f.mtrr {
+            edx |= 1 << 12;
+        }
+        if f.pge {
+            edx |= 1 << 13;
+        }
+        if f.cmov {
+            edx |= 1 << 15;
+        }
+        if f.mmx {
+            edx |= 1 << 23;
+        }
+        if f.fxsr {
+            edx |= 1 << 24;
+        }
+        if f.sse {
+            edx |= 1 << 25;
+        }
+        if f.sse2 {
+            edx |= 1 << 26;
+        }
+        edx
+    };
+
+    /// Where the page tables live: the first physical page above the
+    /// canonical lower half.
+    ///
+    /// The guest's *linear* addresses stop at `0x7fff_ffff_ffff` — one above
+    /// is non-canonical and raises `#GP` before translation — so a physical
+    /// page here is one no guest instruction can name. A Linux process cannot
+    /// see its page tables either, and for the same reason: they are not in
+    /// its address space. [`UserMemory`] is 48 bits wide, so the page is
+    /// there to put them in, and mapping it through `UserMemory` rather than
+    /// around it is what stops `mmap` placement from ever landing on it.
+    const TABLES: u64 = 0x8000_0000_0000;
+
+    /// The four-level page table a Linux process's user half amounts to, as
+    /// far as a level-3 run can tell: **every** canonical lower-half address
+    /// translates to itself, user-accessible and writable, in 1 GiB pages.
+    ///
+    /// Identity because [`UserMemory`]'s map *is* the address space a level-3
+    /// guest has — that is the whole of its memory model — and permissions
+    /// are already enforced there, per mapping, on every access the core
+    /// makes (`core::space`'s `Perms`). Repeating them here would be a second
+    /// copy to keep in step with every `mmap` and `mprotect`; leaving the
+    /// tables wide open and letting the address space refuse is the same
+    /// division the other two architectures have with their MMUs off. An
+    /// unmapped address is a bus fault from the address space, not a
+    /// not-present page, which is exactly what it is on RISC-V and AArch64
+    /// here too.
+    ///
+    /// One `PML4` and 256 page-directory-pointer tables, 1 GiB pages at the
+    /// second level (`PS` in a PDPTE — *Intel SDM* volume 3A §4.5, table
+    /// 4-16): 257 pages, made once per process and shared by its threads
+    /// through `CR3`.
+    fn page_tables(mem: &UserMemory) -> u64 {
+        const ENTRIES: u64 = 512;
+        const LOWER_HALF: u64 = ENTRIES / 2;
+        const LINK: u64 = pte::PRESENT | pte::WRITABLE | pte::USER;
+        let len = (1 + LOWER_HALF) * PAGE_SIZE;
+        let mut bytes = vec![0u8; len as usize];
+        let mut entry = |table: u64, index: u64, value: u64| {
+            let at = (table * PAGE_SIZE + index * 8) as usize;
+            bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        };
+        for i in 0..LOWER_HALF {
+            let pdpt = TABLES + (1 + i) * PAGE_SIZE;
+            entry(0, i, pdpt | LINK);
+            for j in 0..ENTRIES {
+                let gib = (i * ENTRIES + j) << 30;
+                entry(1 + i, j, gib | LINK | pte::PAGE_SIZE);
+            }
+        }
+        mem.map_at(TABLES, len, Prot::RW, "[x86-64 page tables]")
+            .expect("the page above the canonical lower half is free");
+        mem.init_bytes(TABLES, &bytes)
+            .expect("the page tables were just mapped");
+        TABLES
+    }
+
+    /// A 64-bit ring-3 code segment as Linux's `__USER_CS` describes it:
+    /// selector `0x33` (GDT entry 6, RPL 3), `L` set, `D` clear.
+    const USER_CS: SegReg = SegReg {
+        selector: 0x33,
+        base: 0,
+        limit: 0xffff_ffff,
+        ar: ar::PRESENT
+            | ar::S
+            | ar::CODE
+            | ar::RW
+            | ar::ACCESSED
+            | (3 << ar::DPL_SHIFT)
+            | ar::L
+            | ar::GRANULAR,
+    };
+
+    /// `__USER_DS`: selector `0x2b` (GDT entry 5, RPL 3), the stack segment.
+    const USER_DS: SegReg = SegReg {
+        selector: 0x2b,
+        base: 0,
+        limit: 0xffff_ffff,
+        ar: ar::PRESENT
+            | ar::S
+            | ar::RW
+            | ar::ACCESSED
+            | (3 << ar::DPL_SHIFT)
+            | ar::DB
+            | ar::GRANULAR,
+    };
+
+    /// A core in the state a Linux kernel enters a 64-bit process in.
+    ///
+    /// * **Long mode with paging**: `CR0.PE`/`PG`, `CR4.PAE`, `EFER.LME`/`LMA`,
+    ///   and `CR3` at [`page_tables`]. Unlike `SCTLR_EL1.M = 0` or `satp =
+    ///   Bare` there is no "translation off" in long mode — `LMA` *is*
+    ///   `PG` with `LME` — so the identity map is the nearest equivalent.
+    /// * **CPL 3**: `CS` is a DPL-3 64-bit code segment and `SS` a DPL-3 data
+    ///   segment. `DS`, `ES`, `FS` and `GS` are null, which is what Linux
+    ///   loads and what 64-bit mode permits; `FS.base` is set separately, by
+    ///   `arch_prctl`, as [`Thread::set_tls`].
+    /// * **SSE on**: `CR0.EM` clear and `CR0.MP` set, `CR4.OSFXSR` and
+    ///   `OSXMMEXCPT` set. The architecture resets `CR4` to zero, which makes
+    ///   every SSE instruction `#UD` — the counterpart of `CPACR_EL1.FPEN` and
+    ///   `mstatus.FS`, and the x86-64 psABI passes every `double` in an `xmm`
+    ///   register, so nothing compiled for it would get far. `CR0.NE` is the
+    ///   native x87 error reporting every 64-bit kernel selects. The x87 is in
+    ///   its `FNINIT` state and `MXCSR` at `0x1f80`, which is what a new
+    ///   process's `FXSAVE` image holds.
+    /// * `CR0.WP` and `EFER.NXE`, because Linux sets both; neither can be
+    ///   observed through a table with no read-only or no-execute entries.
+    ///   `EFER.SCE` too, though a host exit does not consult it.
+    /// * `RFLAGS.IF` set, as every user process runs; no interrupt reaches a
+    ///   core no controller is wired to.
+    fn cpu(space: &Arc<AddressSpace>, cr3: u64) -> Arc<X86> {
+        let cpu = Arc::new(X86::new(Config::X86_64.with_features(FEATURES)));
+        cpu.attach_space(Arc::clone(space));
+        // The power-on reset is owed until the first step, and would replace
+        // everything written below with the reset vector's state.
+        cpu.complete_reset();
+        let mut sys = cpu.sys();
+        sys.cr0 = cr0::PE | cr0::MP | cr0::ET | cr0::NE | cr0::WP | cr0::PG;
+        sys.cr4 = cr4::PAE | cr4::OSFXSR | cr4::OSXMMEXCPT;
+        sys.efer = efer::SCE | efer::LME | efer::LMA | efer::NXE;
+        sys.cr3 = cr3;
+        *sys.seg_mut(seg::CS) = USER_CS;
+        *sys.seg_mut(seg::SS) = USER_DS;
+        for s in [seg::DS, seg::ES, seg::FS, seg::GS] {
+            *sys.seg_mut(s) = SegReg::null();
+        }
+        cpu.set_sys(sys);
+        let mut regs = cpu.regs();
+        regs.cs = USER_CS.selector;
+        regs.ss = USER_DS.selector;
+        (regs.ds, regs.es, regs.fs, regs.gs) = (0, 0, 0, 0);
+        regs.eflags = flags::IF;
+        cpu.set_regs(regs);
+        let mut x87 = cpu.x87();
+        x87.init();
+        cpu.set_x87(x87);
+        cpu.set_exit_mask(ExitMask::USER);
+        cpu
+    }
+
+    /// One x86-64 guest thread.
+    #[derive(Debug)]
+    struct X64 {
+        cpu: Arc<X86>,
+        space: Arc<AddressSpace>,
+    }
+
+    impl Thread for X64 {
+        fn core(&self) -> Arc<dyn ExitingCore> {
+            Arc::clone(&self.cpu) as Arc<dyn ExitingCore>
+        }
+
+        fn nr(&self) -> u64 {
+            self.cpu.reg(Reg::Rax)
+        }
+
+        fn arg(&self, i: u32) -> u64 {
+            let r = self.cpu.regs();
+            match i {
+                0 => r.rdi,
+                1 => r.rsi,
+                2 => r.rdx,
+                3 => r.r[2],
+                4 => r.r[0],
+                5 => r.r[1],
+                _ => panic!("x86-64 passes six syscall arguments"),
+            }
+        }
+
+        fn set_ret(&self, value: i64) {
+            self.cpu.set_reg(Reg::Rax, value as u64);
+        }
+
+        fn set_sp(&self, sp: u64) {
+            self.cpu.set_sp(sp);
+        }
+
+        /// `FS.base`, which is what `arch_prctl(ARCH_SET_FS)` and `clone`'s
+        /// `CLONE_SETTLS` both write on x86-64, and what `%fs:0` reads.
+        fn set_tls(&self, tls: u64) {
+            let mut sys = self.cpu.sys();
+            sys.fs_base = tls;
+            self.cpu.set_sys(sys);
+        }
+
+        fn pc(&self) -> u64 {
+            self.cpu.pc()
+        }
+
+        fn spawn(&self, sp: u64) -> Arc<dyn Thread> {
+            let child = cpu(&self.space, self.cpu.sys().cr3);
+            // The system registers carry `FS.base`, the segment caches and
+            // `CR3`; the register file `RIP` and the flags.
+            child.set_sys(self.cpu.sys());
+            let mut regs = self.cpu.regs();
+            regs.rsp = sp;
+            regs.rax = 0;
+            child.set_regs(regs);
+            child.set_x87(self.cpu.x87());
+            child.set_sse(self.cpu.sse());
+            Arc::new(X64 {
+                cpu: child,
+                space: Arc::clone(&self.space),
+            })
+        }
+    }
+
+    fn start(mem: &Arc<UserMemory>, entry: u64, sp: u64) -> Arc<dyn Thread> {
+        let space = Arc::clone(mem.space());
+        let cpu = cpu(&space, page_tables(mem));
+        cpu.set_pc(entry);
+        cpu.set_sp(sp);
+        Arc::new(X64 { cpu, space })
+    }
+
+    /// `(asm-generic, x86-64)` for every call the table services.
+    ///
+    /// The x86-64 numbers are the kernel's user-space ABI
+    /// (`asm/unistd_64.h`), which is a published interface and a fact about
+    /// it, not anybody's implementation.
+    const NUMBERS: &[(u64, u64)] = &[
+        (nr::READ, 0),
+        (nr::WRITE, 1),
+        (nr::CLOSE, 3),
+        (nr::FSTAT, 5),
+        (nr::LSEEK, 8),
+        (nr::MMAP, 9),
+        (nr::MPROTECT, 10),
+        (nr::MUNMAP, 11),
+        (nr::BRK, 12),
+        (nr::RT_SIGACTION, 13),
+        (nr::RT_SIGPROCMASK, 14),
+        (nr::IOCTL, 16),
+        (nr::PREAD64, 17),
+        (nr::READV, 19),
+        (nr::WRITEV, 20),
+        (nr::SCHED_YIELD, 24),
+        (nr::MREMAP, 25),
+        (nr::MADVISE, 28),
+        (nr::NANOSLEEP, 35),
+        (nr::GETPID, 39),
+        (nr::CLONE, 56),
+        (nr::EXIT, 60),
+        (nr::UNAME, 63),
+        (nr::FCNTL, 72),
+        (nr::GETUID, 102),
+        (nr::GETGID, 104),
+        (nr::GETEUID, 107),
+        (nr::GETEGID, 108),
+        (nr::GETPPID, 110),
+        (nr::SIGALTSTACK, 131),
+        (nr::GETTID, 186),
+        (nr::TKILL, 200),
+        (nr::FUTEX, 202),
+        (nr::SCHED_GETAFFINITY, 204),
+        (nr::SET_TID_ADDRESS, 218),
+        (nr::CLOCK_GETTIME, 228),
+        (nr::CLOCK_GETRES, 229),
+        (nr::CLOCK_NANOSLEEP, 230),
+        (nr::EXIT_GROUP, 231),
+        (nr::TGKILL, 234),
+        (nr::OPENAT, 257),
+        (nr::NEWFSTATAT, 262),
+        (nr::READLINKAT, 267),
+        (nr::FACCESSAT, 269),
+        (nr::PPOLL, 271),
+        (nr::SET_ROBUST_LIST, 273),
+        (nr::PRLIMIT64, 302),
+        (nr::GETRANDOM, 318),
+        (nr::MEMBARRIER, 324),
+        (nr::RSEQ, 334),
+        (nr::CLONE3, 435),
+    ];
+
+    /// The x86-64 calls that predate `asm-generic` and have no number there.
+    mod legacy {
+        /// `open(path, flags, mode)`.
+        pub(super) const OPEN: u64 = 2;
+        /// `stat(path, buf)`.
+        pub(super) const STAT: u64 = 4;
+        /// `poll(fds, nfds, timeout_ms)`.
+        pub(super) const POLL: u64 = 7;
+        /// `lstat(path, buf)`.
+        pub(super) const LSTAT: u64 = 6;
+        /// `access(path, mode)`.
+        pub(super) const ACCESS: u64 = 21;
+        /// `readlink(path, buf, len)`.
+        pub(super) const READLINK: u64 = 89;
+        /// `arch_prctl(code, addr)`.
+        pub(super) const ARCH_PRCTL: u64 = 158;
+    }
+
+    fn native(generic: u64) -> u64 {
+        NUMBERS
+            .iter()
+            .find(|(g, _)| *g == generic)
+            .map(|(_, n)| *n)
+            .unwrap_or_else(|| panic!("x86-64 has no number for asm-generic call {generic}"))
+    }
+
+    /// x86-64's call as `asm-generic`'s.
+    ///
+    /// Three kinds of difference, each a fact about the ABI:
+    ///
+    /// * **The number.** [`NUMBERS`] maps it.
+    /// * **`clone`'s argument order.** `asm-generic` (and so RISC-V and
+    ///   AArch64) passes `flags, stack, parent_tid, tls, child_tid`; x86-64
+    ///   passes `flags, stack, parent_tid, child_tid, tls` — `clone(2)`,
+    ///   NOTES. Swapped here, so `clone_thread` reads one order.
+    /// * **The path calls `asm-generic` dropped.** `open`, `stat`, `lstat`,
+    ///   `access` and `readlink` are their `*at` forms with `AT_FDCWD`, and
+    ///   `lstat` adds `AT_SYMLINK_NOFOLLOW`; `poll` is `ppoll` with no
+    ///   timeout pointer, which is exact here because this table's `ppoll`
+    ///   never waits.
+    ///
+    /// `arch_prctl` has no generic counterpart at all and comes back as
+    /// [`nr::X86_64_ARCH_PRCTL`]; so does every number this does not know,
+    /// as [`nr::NATIVE`]` | nr`, which the table refuses and reports.
+    fn generic(nr: u64, a: [u64; 6]) -> (u64, [u64; 6]) {
+        /// `AT_FDCWD`, as the register holds it.
+        const AT_FDCWD: u64 = -100i64 as u64;
+        /// `AT_SYMLINK_NOFOLLOW`.
+        const NOFOLLOW: u64 = 0x100;
+        /// `sizeof(sigset_t)` as `ppoll` is told it.
+        const SIGSET: u64 = 8;
+        match nr {
+            legacy::OPEN => (super::nr::OPENAT, [AT_FDCWD, a[0], a[1], a[2], 0, 0]),
+            legacy::STAT => (super::nr::NEWFSTATAT, [AT_FDCWD, a[0], a[1], 0, 0, 0]),
+            legacy::LSTAT => (
+                super::nr::NEWFSTATAT,
+                [AT_FDCWD, a[0], a[1], NOFOLLOW, 0, 0],
+            ),
+            legacy::ACCESS => (super::nr::FACCESSAT, [AT_FDCWD, a[0], a[1], 0, 0, 0]),
+            legacy::READLINK => (super::nr::READLINKAT, [AT_FDCWD, a[0], a[1], a[2], 0, 0]),
+            legacy::POLL => (super::nr::PPOLL, [a[0], a[1], 0, 0, SIGSET, 0]),
+            56 => (super::nr::CLONE, [a[0], a[1], a[2], a[4], a[3], a[5]]),
+            legacy::ARCH_PRCTL => (super::nr::X86_64_ARCH_PRCTL, a),
+            n => match NUMBERS.iter().find(|(_, native)| *native == n) {
+                Some((g, _)) => (*g, a),
+                None => (super::nr::NATIVE | n, a),
+            },
+        }
+    }
+
+    /// `struct stat` as x86-64 lays it out (`asm/stat.h`), 144 bytes, which
+    /// is *not* `asm-generic`'s: `st_nlink` is a full word and comes before
+    /// `st_mode`, and `st_blksize` is a word too. Writing the generic layout
+    /// here would put the mode where `nlink`'s high half is.
+    fn stat(mode: u32, size: u64, ino: u64) -> Vec<u8> {
+        /// The same one device `asm-generic`'s `stat_bytes` reports.
+        const ST_DEV: u64 = 1;
+        let mut out = vec![0u8; 144];
+        out[..8].copy_from_slice(&ST_DEV.to_le_bytes());
+        out[8..16].copy_from_slice(&ino.to_le_bytes());
+        out[16..24].copy_from_slice(&1u64.to_le_bytes()); // st_nlink
+        out[24..28].copy_from_slice(&mode.to_le_bytes());
+        out[48..56].copy_from_slice(&size.to_le_bytes());
+        out[56..64].copy_from_slice(&PAGE_SIZE.to_le_bytes()); // st_blksize
+        out[64..72].copy_from_slice(&size.div_ceil(512).to_le_bytes());
+        out
+    }
+
+    /// x86-64's system-call interface.
+    ///
+    /// `struct sigaction` is 32 bytes here, not 24: x86-64 has
+    /// `SA_RESTORER`, and the kernel's struct carries the restorer pointer
+    /// between the flags and the mask.
+    const ABI: Abi = Abi {
+        native,
+        generic,
+        stat,
+        sigaction: 32,
+    };
+
+    pub(super) const ARCH: Arch = Arch {
+        name: "x86_64",
+        elf: Elf {
+            class: Class::Elf64,
+            data: Endian::Little,
+            machine: EM_X86_64,
+        },
+        hwcap: HWCAP,
+        uname: "x86_64",
+        #[cfg(feature = "std")]
+        suffix: "x86_64",
+        start,
+        asm: Asm {
+            li,
+            ld,
+            st,
+            // No load-reserved / store-conditional: see `Asm::reservation`.
+            reservation: None,
+            nop: &NOP,
+            fpu,
+            jr,
+            syscall: &SYSCALL,
+        },
+        abi: ABI,
+    };
+
+    #[test]
+    fn the_encodings_are_the_manuals() {
+        // Spot checks against *Intel SDM* volume 2's tables, for the forms a
+        // wrong `REX` or `ModRM` would silently turn into another register.
+        assert_eq!(li(0, 1)[..2], [0x48, 0xbf], "mov rdi, imm64");
+        assert_eq!(li(3, 1)[..2], [0x49, 0xba], "mov r10, imm64");
+        assert_eq!(li(Asm::NR, 60).len(), 10);
+        assert_eq!(ld(0, Asm::TMP), [0x48, 0x8b, 0x3b], "mov rdi, [rbx]");
+        assert_eq!(st(1, 3), [0x49, 0x89, 0x32], "mov [r10], rsi");
+        assert_eq!(jr(Asm::TMP), [0xff, 0xe3], "jmp rbx");
+        assert_eq!(jr(4), [0x41, 0xff, 0xe0], "jmp r8");
+        assert_eq!(
+            mem_op(0x8b, 0, 4),
+            [0x48, 0x8b, 0x04, 0x24],
+            "mov rax, [rsp]"
+        );
+        assert_eq!(
+            mem_op(0x8b, 0, 13),
+            [0x49, 0x8b, 0x45, 0x00],
+            "mov rax, [r13+0]"
+        );
+        assert_eq!(
+            fpu(0),
+            [0xf2, 0x48, 0x0f, 0x2a, 0xc7, 0xf2, 0x48, 0x0f, 0x2c, 0xf8],
+            "cvtsi2sd xmm0, rdi; cvttsd2si rdi, xmm0"
+        );
+    }
+
+    #[test]
+    fn a_call_translates_to_the_generic_one_that_means_the_same() {
+        // Every number round-trips, and none of them alias.
+        for &(g, n) in NUMBERS {
+            assert_eq!(native(g), n);
+            assert_eq!(generic(n, [0; 6]).0, g, "x86-64 {n}");
+        }
+        // `clone`'s last two arguments swap.
+        let (nr, args) = generic(56, [1, 2, 3, 4, 5, 6]);
+        assert_eq!((nr, args), (super::nr::CLONE, [1, 2, 3, 5, 4, 6]));
+        // The path calls gain a directory.
+        let (nr, args) = generic(legacy::OPEN, [0x1000, 0o2_000_000, 0, 0, 0, 0]);
+        assert_eq!(nr, super::nr::OPENAT);
+        assert_eq!(args[..3], [-100i64 as u64, 0x1000, 0o2_000_000]);
+        assert_eq!(generic(legacy::LSTAT, [7, 8, 0, 0, 0, 0]).1[3], 0x100);
+        // `arch_prctl` is the architecture's own, and an unknown call is
+        // marked rather than mistaken for a generic one: x86-64's 258 is
+        // `mkdirat`, and generic 258 is RISC-V's `hwprobe`.
+        assert_eq!(
+            generic(legacy::ARCH_PRCTL, [0; 6]).0,
+            super::nr::X86_64_ARCH_PRCTL
+        );
+        assert_eq!(generic(258, [0; 6]).0, super::nr::NATIVE | 258);
+    }
+}
+
 /// Where entropy comes from when the journal decides to actually ask.
 ///
 /// A boxed closure rather than a call into `host/`, because the point of the
@@ -2067,6 +2732,7 @@ struct Task {
 /// architecture with no `SA_RESTORER`: a handler pointer, a flags word and a
 /// 64-bit signal mask. RISC-V and AArch64 are both of those; an architecture
 /// that is not says so in [`Abi::sigaction`].
+#[cfg(any(feature = "cpu-riscv", feature = "cpu-arm-a64"))]
 const K_SIGACTION: usize = 24;
 
 /// One thread parked on a futex word.
@@ -2348,6 +3014,24 @@ impl Kernel {
             // implementing the call would mean inventing a second, richer
             // description of a core that already describes itself once.
             nr::RISCV_HWPROBE if self.arch.elf.machine == EM_RISCV => -errno::NOSYS,
+            // x86-64 sets its thread pointer through the kernel, because
+            // `FS.base` is a model-specific register user mode cannot write
+            // (`WRFSBASE` exists, but only once a kernel has set
+            // `CR4.FSGSBASE`, and neither libc assumes it). `ARCH_SET_FS` is
+            // the whole of what musl and glibc start with; everything else —
+            // `ARCH_GET_FS`, the CET and AMX queries newer glibc makes — gets
+            // the `-EINVAL` a kernel without the feature gives, and both libcs
+            // carry on.
+            nr::X86_64_ARCH_PRCTL if self.arch.elf.machine == EM_X86_64 => {
+                /// `ARCH_SET_FS`, from `asm/prctl.h`.
+                const ARCH_SET_FS: u64 = 0x1002;
+                if a(0) == ARCH_SET_FS {
+                    t.set_tls(a(1));
+                    0
+                } else {
+                    -errno::INVAL
+                }
+            }
             other => {
                 if !self.refused.contains(&other) {
                     self.refused.push(other);
@@ -3401,6 +4085,7 @@ impl Kernel {
 
 /// `struct stat` as `asm-generic/stat.h` lays it out: 128 bytes, of which
 /// anything in a level-3 run looks at `st_mode`, `st_size` and `st_blksize`.
+#[cfg(any(feature = "cpu-riscv", feature = "cpu-arm-a64"))]
 fn stat_bytes(mode: u32, size: u64, ino: u64) -> Vec<u8> {
     /// One device for everything staged. It only has to be the same for two
     /// files that are the same file and different from nothing else, because
@@ -5866,7 +6551,7 @@ fn a_real_threaded_binary_spawns_joins_and_agrees_on_the_answer() {
 }
 
 /// What `tests/usermode/threads.rs` prints when every increment landed.
-#[cfg(feature = "std")]
+#[cfg(all(feature = "std", feature = "cpu-arm-a64"))]
 const THREADS_TOTAL: &str = "counter = 40000";
 
 /// The same threaded binary, on a part that has `FEAT_LSE` and says so.

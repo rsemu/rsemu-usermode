@@ -51,7 +51,8 @@
 //! # What that adds up to, measured
 //!
 //! The four pieces above are enough to run **real Linux binaries, statically
-//! and dynamically linked, on two architectures**.
+//! and dynamically linked, on two architectures** — statically linked on a
+//! third.
 //!
 //! An ordinary `std` Rust `hello world` starts through `musl`'s
 //! `__libc_start_main`, finds its own program headers through the auxiliary
@@ -69,6 +70,12 @@
 //! numbers and the unprivileged state a kernel would have established. §2.1's
 //! claim that a syscall exit is *"a property of a core"* rather than a
 //! property of RISC-V is now measured.
+//!
+//! The static pair runs on `x86_64-unknown-linux-musl` too, through the
+//! x86 core's [`ExitingCore`](crate::core::exec::ExitingCore) — the first
+//! architecture whose syscall interface is not `asm-generic`, so the
+//! consumer translates numbers and structures at its edge, and the first that
+//! needs a page table, because long mode has no translation-off state.
 //!
 //! A **dynamically linked** program runs too, on both architectures, under a
 //! real `ld.so`: an `ET_DYN` executable with a `PT_INTERP`, one `DT_NEEDED`, a
@@ -214,6 +221,8 @@ pub(crate) mod cpu {
     pub(crate) use rsemu_cpu_arm as arm;
     #[cfg(test)]
     pub(crate) use rsemu_cpu_riscv as riscv;
+    #[cfg(test)]
+    pub(crate) use rsemu_cpu_x86 as x86;
 }
 #[allow(unused_imports)]
 pub(crate) mod dev {
@@ -230,7 +239,10 @@ pub mod sched;
 /// against a real binary. `#[cfg(test)]` and staying that way: §2.1 puts a
 /// syscall table, an ELF loader and a process model in the *consumer*, and
 /// this module exists to demonstrate that line is holdable, not to cross it.
-#[cfg(all(test, any(feature = "cpu-riscv", feature = "cpu-arm-a64")))]
+#[cfg(all(
+    test,
+    any(feature = "cpu-riscv", feature = "cpu-arm-a64", feature = "cpu-x86")
+))]
 mod proof;
 #[cfg(test)]
 mod tests;
