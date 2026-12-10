@@ -1084,26 +1084,16 @@ trait Thread: Send + Sync + ::core::fmt::Debug {
     /// The core the scheduler runs.
     fn core(&self) -> Arc<dyn ExitingCore>;
 
-    /// The syscall number the guest just asked for.
+    /// The syscall number the guest just asked for, as the architecture
+    /// numbers it. [`Abi::generic`] translates it.
     fn nr(&self) -> u64;
 
-    /// Argument `i`, zero based. Every `asm-generic` architecture passes six.
+    /// Argument `i`, zero based, from the register the architecture's ABI
+    /// passes it in. Every Linux architecture passes six.
     fn arg(&self, i: u32) -> u64;
 
     /// Write what the call returns — negative for an errno.
-    ///
-    /// It lands in the same register [`arg`](Thread::arg)`(0)` reads, on both
-    /// architectures and on every other `asm-generic` one, which is why a test
-    /// can read a call's result back without a second accessor.
     fn set_ret(&self, value: i64);
-
-    /// Put a call's number and arguments in place, the way an instruction
-    /// would have.
-    ///
-    /// A core is a register file to a syscall kernel, and this is that and
-    /// nothing else: no instruction is executed. It exists so the policy can
-    /// be tested without assembling a guest for every question.
-    fn set_call(&self, nr: u64, args: &[u64]);
 
     /// Point the guest at a stack.
     fn set_sp(&self, sp: u64);
@@ -1214,9 +1204,10 @@ impl Asm {
 ///
 /// The whole list, for whoever adds the next one: the ELF identity its
 /// processes have ([`Elf`]), what it tells a guest about itself (`hwcap`,
-/// `uname`), a function that builds a core in the state a Linux kernel leaves
-/// a process in (`start`, returning a [`Thread`]), and the encodings the
-/// synthetic guests are assembled from ([`Asm`]).
+/// `uname`), how its system calls differ from `asm-generic`'s ([`Abi`]), a
+/// function that builds a core in the state a Linux kernel leaves a process
+/// in (`start`, returning a [`Thread`]), and the encodings the synthetic
+/// guests are assembled from ([`Asm`]).
 #[derive(Debug, Clone, Copy)]
 struct Arch {
     /// What this is called in a test name and a diagnostic.
@@ -1243,16 +1234,54 @@ struct Arch {
     start: fn(mem: &Arc<UserMemory>, entry: u64, sp: u64) -> Arc<dyn Thread>,
     /// The instructions the synthetic guests are made of.
     asm: Asm,
+    /// How this architecture's system calls are numbered and laid out.
+    abi: Abi,
 }
 
 impl Arch {
-    /// Ask for system call `nr` with whatever is already in the argument
-    /// registers: the number into its register, then the call instruction.
+    /// Ask for `asm-generic` system call `nr` with whatever is already in the
+    /// argument registers: the architecture's number for it into its
+    /// register, then the call instruction.
     fn sys(&self, nr: u64) -> Vec<u8> {
-        let mut c = (self.asm.li)(Asm::NR, nr);
+        let mut c = (self.asm.li)(Asm::NR, (self.abi.native)(nr));
         c.extend_from_slice(self.asm.syscall);
         c
     }
+}
+
+/// How an architecture's Linux system-call interface differs from
+/// `asm-generic`'s, which is the one the syscall table below is written in.
+///
+/// For RISC-V and AArch64 it does not: they *are* `asm-generic`
+/// ([`Abi::ASM_GENERIC`]). Every architecture older than 2012 has a table of
+/// its own, a few calls `asm-generic` dropped (`open`, `stat`, `poll`, …), a
+/// few argument orders of its own (`clone`'s, most famously), and its own
+/// `struct stat`. That is what this translates — at the edge, once per call,
+/// so the table itself never learns which architecture asked.
+#[derive(Debug, Clone, Copy)]
+struct Abi {
+    /// The architecture's number for `asm-generic` call `nr` — what a
+    /// synthetic guest loads before its call instruction.
+    native: fn(nr: u64) -> u64,
+    /// A call as the guest made it — the architecture's number and its six
+    /// argument registers — as the `asm-generic` call that means the same.
+    generic: fn(nr: u64, args: [u64; 6]) -> (u64, [u64; 6]),
+    /// `struct stat`, as this architecture lays it out, for a file of `mode`
+    /// and `size` with inode `ino`.
+    stat: fn(mode: u32, size: u64, ino: u64) -> Vec<u8>,
+    /// `sizeof(struct sigaction)` as the kernel reads and writes it.
+    sigaction: usize,
+}
+
+impl Abi {
+    /// `asm-generic` itself: RISC-V, AArch64, and every architecture added
+    /// since — LoongArch, ARC, C-SKY, Nios II, OpenRISC.
+    const ASM_GENERIC: Abi = Abi {
+        native: |nr| nr,
+        generic: |nr, args| (nr, args),
+        stat: stat_bytes,
+        sigaction: K_SIGACTION,
+    };
 }
 
 /// Every architecture this build can run a level-3 guest on.
@@ -1287,7 +1316,7 @@ mod riscv {
     use crate::cpu::riscv::csr::{Priv, status};
     use crate::cpu::riscv::{Config, Hart};
 
-    use super::{Arch, Asm, Class, Elf, Endian, Reservation, Thread, UserMemory, le32};
+    use super::{Abi, Arch, Asm, Class, Elf, Endian, Reservation, Thread, UserMemory, le32};
 
     /// The hardware register a role maps onto: `a0`..`a5` are `x10`..`x15`,
     /// the number is in `a7` (`x17`), and a synthetic guest's scratch is `t0`.
@@ -1447,13 +1476,6 @@ mod riscv {
             self.hart.set_x(10, value as u64);
         }
 
-        fn set_call(&self, nr: u64, args: &[u64]) {
-            self.hart.set_x(17, nr);
-            for (i, a) in args.iter().enumerate() {
-                self.hart.set_x(10 + i as u32, *a);
-            }
-        }
-
         fn set_sp(&self, sp: u64) {
             self.hart.set_x(2, sp);
         }
@@ -1516,6 +1538,7 @@ mod riscv {
             jr,
             syscall: &ECALL,
         },
+        abi: Abi::ASM_GENERIC,
     };
 }
 
@@ -1533,7 +1556,7 @@ mod a64 {
     use crate::cpu::arm::a64::sysreg::El;
     use crate::cpu::arm::a64::{Config, Cpu};
 
-    use super::{Arch, Asm, Class, Elf, Endian, Reservation, Thread, UserMemory, le32};
+    use super::{Abi, Arch, Asm, Class, Elf, Endian, Reservation, Thread, UserMemory, le32};
 
     /// The hardware register a role maps onto. The arguments already *are*
     /// `x0`..`x5`; the number is `x8` and a synthetic guest's scratch is `x9`.
@@ -1689,13 +1712,6 @@ mod a64 {
             self.cpu.set_x(0, value as u64);
         }
 
-        fn set_call(&self, nr: u64, args: &[u64]) {
-            self.cpu.set_x(8, nr);
-            for (i, a) in args.iter().enumerate() {
-                self.cpu.set_x(i as u32, *a);
-            }
-        }
-
         fn set_sp(&self, sp: u64) {
             self.cpu.set_sp(sp);
         }
@@ -1784,6 +1800,7 @@ mod a64 {
         suffix: "aarch64",
         start,
         asm: ASM,
+        abi: Abi::ASM_GENERIC,
     };
 
     /// The same architecture on a part that has `FEAT_LSE`, told so.
@@ -1806,6 +1823,7 @@ mod a64 {
         suffix: "aarch64",
         start: start_lse,
         asm: ASM,
+        abi: Abi::ASM_GENERIC,
     };
 }
 
@@ -2047,7 +2065,8 @@ struct Task {
 
 /// `sizeof(struct sigaction)` as the kernel sees it on an `asm-generic`
 /// architecture with no `SA_RESTORER`: a handler pointer, a flags word and a
-/// 64-bit signal mask. RISC-V and AArch64 are both of those.
+/// 64-bit signal mask. RISC-V and AArch64 are both of those; an architecture
+/// that is not says so in [`Abi::sigaction`].
 const K_SIGACTION: usize = 24;
 
 /// One thread parked on a futex word.
@@ -2087,7 +2106,7 @@ struct Kernel {
     /// Nothing here ever *delivers* a signal — there is nothing in a level-3
     /// run to raise one — so this is a register and no more. It still has to
     /// be a real one: see [`Kernel::rt_sigaction`].
-    sigactions: BTreeMap<u32, [u8; K_SIGACTION]>,
+    sigactions: BTreeMap<u32, Vec<u8>>,
     /// Threads waiting on a futex word, keyed by address and in arrival order.
     ///
     /// A `BTreeMap` of `Vec`s rather than a hash of sets, because a wake of
@@ -2206,22 +2225,44 @@ impl Kernel {
     /// when the **process** is over — which is not the same as a thread
     /// exiting, and telling those apart is most of what `exit` versus
     /// `exit_group` means.
+    ///
+    /// The call is read in the architecture's terms — its number, its six
+    /// argument registers — and translated to `asm-generic`'s by
+    /// [`Abi::generic`] before anything looks at it, so the table below is
+    /// one table for every architecture.
     fn service(&mut self, id: ThreadId) -> Option<i32> {
         self.current = id;
         let t = Arc::clone(&self.tasks.get(&id).expect("the thread that ran").thread);
-        let a = |i: u32| t.arg(i);
-        let nr = t.nr();
+        let native: [u64; 6] = ::core::array::from_fn(|i| t.arg(i as u32));
+        let (nr, args) = (self.arch.abi.generic)(t.nr(), native);
+        self.call(id, &t, nr, args).err().flatten()
+    }
+
+    /// Carry out `asm-generic` call `nr` for thread `t`, and write its result
+    /// back.
+    ///
+    /// `Ok` with the result when the thread carries on; `Err` when it does
+    /// not, holding the process's status if the process is over too.
+    fn call(
+        &mut self,
+        id: ThreadId,
+        t: &Arc<dyn Thread>,
+        nr: u64,
+        args: [u64; 6],
+    ) -> Result<i64, Option<i32>> {
+        let t = Arc::clone(t);
+        let a = |i: u32| args[i as usize];
         let ret = match nr {
             // The whole process stops, however many threads are still in it.
             nr::EXIT_GROUP => {
                 self.trace.push((nr, 0));
-                return Some(a(0) as i32);
+                return Err(Some(a(0) as i32));
             }
             // One thread stops. The process outlives it unless it was the
             // last, and `main` returning is exactly that case.
             nr::EXIT => {
                 self.trace.push((nr, 0));
-                return self.exit_thread(id, a(0) as i32);
+                return Err(self.exit_thread(id, a(0) as i32));
             }
             nr::WRITE => self.write(a(0), a(1), a(2)),
             nr::WRITEV => self.writev(a(0), a(1), a(2)),
@@ -2316,7 +2357,7 @@ impl Kernel {
         };
         self.trace.push((nr, ret));
         t.set_ret(ret);
-        None
+        Ok(ret)
     }
 
     /// The current thread's bookkeeping.
@@ -2328,13 +2369,17 @@ impl Kernel {
     /// Ask for `nr` with `args` on behalf of the current thread, and report
     /// what it was told.
     ///
-    /// The test-side spelling of an `ecall`, with no guest under it.
+    /// The test-side spelling of an `ecall`, with no guest under it. `nr`
+    /// and `args` are `asm-generic`'s whatever the architecture, because the
+    /// question is about the table and not about [`Abi::generic`] — which
+    /// has tests of its own.
     fn ask(&mut self, nr: u64, args: &[u64]) -> i64 {
         let id = self.current;
         let t = Arc::clone(&self.tasks[&id].thread);
-        t.set_call(nr, args);
-        assert!(self.service(id).is_none(), "call {nr} ended the process");
-        t.arg(0) as i64
+        let mut all = [0u64; 6];
+        all[..args.len()].copy_from_slice(args);
+        self.call(id, &t, nr, all)
+            .unwrap_or_else(|_| panic!("call {nr} ended the thread"))
     }
 
     /// The process's first thread, which is the only one that exists before
@@ -2809,7 +2854,7 @@ impl Kernel {
         let size = if sized { bytes.len() as u64 } else { 0 };
         match self
             .mem
-            .write_bytes(buf, &stat_bytes(S_IFREG | 0o444, size, ino))
+            .write_bytes(buf, &(self.arch.abi.stat)(S_IFREG | 0o444, size, ino))
         {
             Ok(()) => 0,
             Err(_) => -errno::INVAL,
@@ -3214,7 +3259,10 @@ impl Kernel {
         } else {
             return -errno::BADF;
         };
-        match self.mem.write_bytes(buf, &stat_bytes(mode, size, ino)) {
+        match self
+            .mem
+            .write_bytes(buf, &(self.arch.abi.stat)(mode, size, ino))
+        {
             Ok(()) => 0,
             Err(_) => -errno::INVAL,
         }
@@ -3233,27 +3281,28 @@ impl Kernel {
     /// is precisely the signature of this class of defect and precisely why
     /// the trace is compared rather than the output.
     ///
-    /// `struct sigaction` as `asm-generic` lays it out for an architecture
-    /// with no `SA_RESTORER`, which RISC-V and AArch64 both are: a handler, a
-    /// flags word and a 64-bit mask.
+    /// `struct sigaction` is stored as the bytes the guest wrote, in the
+    /// size its architecture's kernel reads ([`Abi::sigaction`]) — nothing
+    /// here interprets one, because nothing here delivers a signal.
     fn rt_sigaction(&mut self, sig: u64, act: u64, old: u64) -> i64 {
         /// Signals 1..=64; `NSIG` is 64 on every `asm-generic` architecture.
         const NSIG: u64 = 64;
         if sig == 0 || sig > NSIG {
             return -errno::INVAL;
         }
+        let size = self.arch.abi.sigaction;
         if old != 0 {
             let bytes = self
                 .sigactions
                 .get(&(sig as u32))
-                .copied()
-                .unwrap_or([0u8; K_SIGACTION]);
+                .cloned()
+                .unwrap_or_else(|| vec![0u8; size]);
             if self.mem.write_bytes(old, &bytes).is_err() {
                 return -errno::INVAL;
             }
         }
         if act != 0 {
-            let mut bytes = [0u8; K_SIGACTION];
+            let mut bytes = vec![0u8; size];
             if self.mem.read_bytes(act, &mut bytes).is_err() {
                 return -errno::INVAL;
             }
