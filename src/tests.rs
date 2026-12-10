@@ -1321,3 +1321,218 @@ mod riscv_guest {
         assert_eq!(recording.remaining(), 0);
     }
 }
+
+// ---------------------------------------------------------------------------
+// The proof guest on 32-bit ARM: Linux EABI user mode, `write` then `exit`
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "cpu-arm-aprofile")]
+mod arm32_guest {
+    use super::*;
+
+    use crate::core::exec::{Access, ExitMask, ExitReason, ExitingCore};
+    use crate::cpu::arm::aprofile::{Arm, Config, psr};
+
+    // The encodings, condition `AL`, from DDI 0406C chapter A8.
+
+    /// `MOV Rd, #imm8`, A1 (A8.8.102) with a zero rotation.
+    const fn mov(rd: u32, imm8: u32) -> u32 {
+        0xe3a0_0000 | (rd << 12) | (imm8 & 0xff)
+    }
+
+    /// `MOVW Rd, #imm16`, A2 (A8.8.102): `cond 0011 0000 imm4 Rd imm12`.
+    const fn movw(rd: u32, imm16: u32) -> u32 {
+        0xe300_0000 | ((imm16 >> 12) << 16) | (rd << 12) | (imm16 & 0xfff)
+    }
+
+    /// `MOVT Rd, #imm16`, A1 (A8.8.106): `cond 0011 0100 imm4 Rd imm12`.
+    const fn movt(rd: u32, imm16: u32) -> u32 {
+        0xe340_0000 | ((imm16 >> 12) << 16) | (rd << 12) | (imm16 & 0xfff)
+    }
+
+    /// `STR Rt, [Rn]`, A1 (A8.8.204): `cond 010 P=1 U=1 0 W=0 0 Rn Rt 0`.
+    const fn str(rt: u32, rn: u32) -> u32 {
+        0xe580_0000 | (rn << 16) | (rt << 12)
+    }
+
+    /// `SVC #0`, A1 (A8.8.228).
+    const SVC: u32 = 0xef00_0000;
+
+    /// `MRC p15, 0, R3, c13, c0, 3` — read `TPIDRURO` (A8.8.108, B4.1.151).
+    const MRC_TPIDRURO_R3: u32 = 0xee1d_3f70;
+
+    /// `MOVS Rd, #imm8`, Thumb T1 (A8.8.102).
+    const fn t_movs(rd: u16, imm8: u16) -> u16 {
+        0x2000 | (rd << 8) | (imm8 & 0xff)
+    }
+
+    /// `LSLS Rd, Rm, #imm5`, Thumb T1 (A8.8.94): `000 00 imm5 Rm Rd`.
+    const fn t_lsls(rd: u16, rm: u16, imm5: u16) -> u16 {
+        (imm5 << 6) | (rm << 3) | rd
+    }
+
+    /// `SVC #0`, Thumb T1 (A8.8.228).
+    const T_SVC: u16 = 0xdf00;
+
+    const TEXT: u64 = 0x1_0000;
+    const MESSAGE: u64 = 0x2_0000;
+    const STACK_TOP: u64 = 0x8000_0000;
+    const TLS: u32 = 0x7000_1000;
+
+    /// The Linux ARM EABI numbers this test's handler answers: the call in
+    /// `R7`, arguments from `R0`, the result in `R0`. Facts about an ABI the
+    /// consumer owns (§2.1); nothing outside this module names them.
+    const SYS_EXIT: u32 = 1;
+    const SYS_WRITE: u32 = 4;
+
+    /// The guest, in ARM state: read the TLS register into `R3`, then
+    /// `write(1, MESSAGE, len)` and `exit(0)`.
+    fn program(len: u32) -> Vec<u8> {
+        let words = [
+            MRC_TPIDRURO_R3,
+            mov(0, 1),
+            movw(1, MESSAGE as u32 & 0xffff),
+            movt(1, (MESSAGE >> 16) as u32),
+            mov(2, len),
+            mov(7, SYS_WRITE),
+            SVC,
+            mov(0, 0),
+            mov(7, SYS_EXIT),
+            SVC,
+        ];
+        words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    /// The same guest in Thumb, without the TLS read.
+    fn program_thumb(len: u16) -> Vec<u8> {
+        let halves = [
+            t_movs(0, 1),
+            t_movs(1, (MESSAGE >> 12) as u16),
+            t_lsls(1, 1, 12),
+            t_movs(2, len),
+            t_movs(7, SYS_WRITE as u16),
+            T_SVC,
+            t_movs(0, 0),
+            t_movs(7, SYS_EXIT as u16),
+            T_SVC,
+        ];
+        halves.iter().flat_map(|h| h.to_le_bytes()).collect()
+    }
+
+    /// A fresh level-3 map with `code` and `message` in it, and a Cortex-A9
+    /// left in the state a kernel's exec leaves a process in.
+    fn boot(code: &[u8], message: &[u8], thumb: bool) -> (Arc<UserMemory>, Arc<Arm>) {
+        let mem = Arc::new(UserMemory::new(32));
+        mem.map_at(TEXT, 0x1000, Prot::RX, "text").unwrap();
+        mem.map_at(MESSAGE, 0x1000, Prot::READ, "rodata").unwrap();
+        mem.map_at(STACK_TOP - 0x4000, 0x4000, Prot::RW, "[stack]")
+            .unwrap();
+        mem.init_bytes(TEXT, code).unwrap();
+        mem.init_bytes(MESSAGE, message).unwrap();
+
+        let cpu = Arc::new(Arm::new(Config::CORTEX_A9));
+        cpu.attach_space(Arc::clone(mem.space()));
+        // User mode first: it moves the banked stack pointer, so the stack
+        // is set after it.
+        cpu.enter_user_mode();
+        if thumb {
+            cpu.set_cpsr(cpu.cpsr() | psr::T);
+        }
+        cpu.set_tpidruro(TLS).unwrap();
+        ExitingCore::set_pc(&*cpu, TEXT);
+        ExitingCore::set_sp(&*cpu, STACK_TOP - 0x100);
+        (mem, cpu)
+    }
+
+    /// The consumer's loop: service `write` and `exit` until the guest
+    /// exits, and return what it wrote, its status and the `R3` it had at
+    /// its first call.
+    fn serve(mem: &UserMemory, cpu: &Arc<Arm>) -> (Vec<u8>, i32, u32) {
+        cpu.set_exit_mask(ExitMask::USER);
+        let clock = Arc::new(GuestClock::new());
+        let threads = ThreadSet::new(Arc::clone(&clock));
+        let id = threads.insert(Arc::clone(cpu) as Arc<dyn ExitingCore>);
+        let mut output = Vec::new();
+        let mut tls_seen = None;
+        let mut syscalls = 0;
+        loop {
+            let stop = threads.run_next().expect("the guest is runnable");
+            let Some(exit) = stop.exit else { continue };
+            assert_eq!(
+                exit.reason,
+                ExitReason::SYSCALL,
+                "the guest faulted at {:#x} (detail {:#x})",
+                exit.pc,
+                exit.detail
+            );
+            syscalls += 1;
+            assert!(syscalls < 10, "the guest is looping");
+            tls_seen.get_or_insert(cpu.reg(3));
+            match cpu.reg(7) {
+                SYS_WRITE => {
+                    let (fd, buf, len) = (cpu.reg(0), cpu.reg(1), cpu.reg(2));
+                    assert_eq!(fd, 1);
+                    let mut bytes = alloc::vec![0u8; len as usize];
+                    mem.read_bytes(u64::from(buf), &mut bytes).unwrap();
+                    output.extend_from_slice(&bytes);
+                    cpu.set_reg(0, len);
+                }
+                SYS_EXIT => {
+                    threads.remove(id);
+                    assert_eq!(syscalls, 2);
+                    assert!(clock.ticks() > 0, "virtual time advanced");
+                    return (output, cpu.reg(0) as i32, tls_seen.unwrap());
+                }
+                other => panic!("the guest made an unexpected call {other}"),
+            }
+        }
+    }
+
+    /// The gate on a third architecture: a hand-assembled EABI program
+    /// writes to fd 1 and exits, serviced from outside the core.
+    #[test]
+    fn a_hand_assembled_arm_guest_writes_to_fd_one_and_exits() {
+        let message = b"hello from 32-bit arm\n";
+        let (mem, cpu) = boot(&program(message.len() as u32), message, false);
+        let (output, status, tls) = serve(&mem, &cpu);
+        assert_eq!(output, message);
+        assert_eq!(status, 0);
+        assert_eq!(tls, TLS, "the guest read the TLS register the host set");
+    }
+
+    #[test]
+    fn the_same_guest_runs_in_thumb() {
+        let message = b"and in thumb\n";
+        let (mem, cpu) = boot(&program_thumb(message.len() as u16), message, true);
+        let (output, status, _) = serve(&mem, &cpu);
+        assert_eq!(output, message);
+        assert_eq!(status, 0);
+        assert!(cpu.is_thumb());
+    }
+
+    #[test]
+    fn a_store_to_read_only_memory_is_a_write_fault() {
+        // `STR R0, [R1]` with `R1` pointing at the read-only message.
+        let code = str(0, 1).to_le_bytes();
+        let (_mem, cpu) = boot(&code, b"x", false);
+        cpu.set_reg(1, MESSAGE as u32);
+        cpu.set_exit_mask(ExitMask::USER);
+        let exit = cpu.run_to_exit_ticks(100).exit.expect("the store faults");
+        assert_eq!(exit.reason, ExitReason::FAULT);
+        assert_eq!(exit.access, Access::Write);
+        assert_eq!(exit.address, MESSAGE);
+        assert_eq!(ExitingCore::pc(&*cpu), TEXT, "resumes at the store");
+    }
+
+    #[test]
+    fn executing_data_is_an_execute_fault() {
+        // The message is mapped without execute permission.
+        let (_mem, cpu) = boot(&program(1), b"x", false);
+        ExitingCore::set_pc(&*cpu, MESSAGE);
+        cpu.set_exit_mask(ExitMask::USER);
+        let exit = cpu.run_to_exit_ticks(100).exit.expect("the fetch faults");
+        assert_eq!(exit.reason, ExitReason::FAULT);
+        assert_eq!(exit.access, Access::Execute);
+        assert_eq!(exit.address, MESSAGE);
+    }
+}

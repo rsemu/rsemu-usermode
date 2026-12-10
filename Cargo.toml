@@ -52,6 +52,10 @@ default = ["std", "usermode"]
 # here checks it; `rsemu-cpu-arm` turns it on in this crate where it depends on it.
 cpu-arm-a64 = []
 
+# The name `cpu-arm-aprofile`, which `rsemu-cpu-arm` owns: a flag here, because the code
+# here checks it; `rsemu-cpu-arm` turns it on in this crate where it depends on it.
+cpu-arm-aprofile = []
+
 # The name `cpu-riscv`, which `rsemu-cpu-riscv` owns: a flag here, because the code
 # here checks it; `rsemu-cpu-riscv` turns it on in this crate where it depends on it.
 cpu-riscv = []

@@ -141,6 +141,24 @@
 //! mapping is checked for execute permission. `mem`'s header says which half
 //! of that belongs here.
 //!
+//! # The cores that can be driven this way
+//!
+//! Any core that implements [`ExitingCore`](crate::core::exec::ExitingCore).
+//! What differs between them is the unprivileged state a kernel would have
+//! established, and each core offers that through its own public surface:
+//!
+//! | Core | Unprivileged state | Thread pointer | Syscall number, arguments, result |
+//! | --- | --- | --- | --- |
+//! | RISC-V (`cpu-riscv`) | `Csrs::priv_mode = User`, `mstatus.FS` on | `x4` (`tp`) | `a7`; `a0`..`a5`; `a0` |
+//! | AArch64 (`cpu-arm-a64`) | `SysRegs::el = El0`, `cpacr` `FPEN = 0b11` | `SysRegs::tpidr_el0` | `x8`; `x0`..`x5`; `x0` |
+//! | 32-bit ARM (`cpu-arm-aprofile`) | `Arm::enter_user_mode` | `Arm::set_tpidruro` | `R7`; `R0`..`R6`; `R0` (Linux EABI) |
+//!
+//! The 32-bit core needs a part with an ARMv6K-or-later CP15 for the
+//! thread pointer — `Config::CORTEX_A9` or `Config::ARM1176JZFS` — and a
+//! Thumb entry point is the `CPSR`'s `T` bit, set after `enter_user_mode`.
+//! `proof.rs` runs real binaries on the first two; the third has a
+//! hand-assembled guest in this module's tests.
+//!
 //! # Driving it
 //!
 //! The loop is the consumer's; rsemu is pulled from, never called back into.
