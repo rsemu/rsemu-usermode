@@ -214,16 +214,204 @@ fn at(file: &[u8], off: u64, len: u64) -> LoadResult<&[u8]> {
     Ok(&file[off..end])
 }
 
-fn u16_at(file: &[u8], off: u64) -> LoadResult<u16> {
-    Ok(u16::from_le_bytes(at(file, off, 2)?.try_into().unwrap()))
+/// `EI_CLASS`: how wide an image's addresses are.
+///
+/// A property of the *architecture* as a level-3 process sees it, not of the
+/// file: a RISC-V, AArch64 or x86-64 Linux process is ELFCLASS64 and an ARM,
+/// m68k, SH-4 or MIPS o32 one is ELFCLASS32, and the loader refuses the other
+/// rather than guessing. The class decides every field width below and the
+/// width of a word on the initial stack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Class {
+    /// `ELFCLASS32`: 32-bit addresses, `Elf32_Ehdr` and `Elf32_Phdr`.
+    Elf32,
+    /// `ELFCLASS64`: 64-bit addresses, `Elf64_Ehdr` and `Elf64_Phdr`.
+    Elf64,
 }
 
-fn u32_at(file: &[u8], off: u64) -> LoadResult<u32> {
-    Ok(u32::from_le_bytes(at(file, off, 4)?.try_into().unwrap()))
+/// `EI_DATA`: the byte order of every multi-byte field in the file — and,
+/// because a file is only ever run by the architecture it was built for, of
+/// every word the loader puts on the guest's stack too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Endian {
+    /// `ELFDATA2LSB`.
+    Little,
+    /// `ELFDATA2MSB`.
+    Big,
 }
 
-fn u64_at(file: &[u8], off: u64) -> LoadResult<u64> {
-    Ok(u64::from_le_bytes(at(file, off, 8)?.try_into().unwrap()))
+/// What an ELF file has to say about itself to be run as this architecture's.
+///
+/// Field offsets are the System V gABI's, "ELF Header" and "Program Header":
+/// the two classes have the same fields in different widths, and in the
+/// program header a different order — `p_flags` moved up beside `p_type` in
+/// `Elf64_Phdr`, which keeps the 64-bit fields after it naturally aligned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Elf {
+    /// `EI_CLASS`.
+    class: Class,
+    /// `EI_DATA`.
+    data: Endian,
+    /// `e_machine`, from the architecture's psABI.
+    machine: u16,
+}
+
+impl Elf {
+    /// `EI_CLASS`'s byte.
+    const fn class_byte(self) -> u8 {
+        match self.class {
+            Class::Elf32 => 1,
+            Class::Elf64 => 2,
+        }
+    }
+
+    /// `EI_DATA`'s byte.
+    const fn data_byte(self) -> u8 {
+        match self.data {
+            Endian::Little => 1,
+            Endian::Big => 2,
+        }
+    }
+
+    /// The width of an address, of an offset in the file, and of a word on
+    /// the initial stack.
+    const fn word(self) -> u64 {
+        match self.class {
+            Class::Elf32 => 4,
+            Class::Elf64 => 8,
+        }
+    }
+
+    /// `sizeof(ElfN_Ehdr)`, which is also where a linker puts the program
+    /// header table.
+    const fn ehdr_size(self) -> u64 {
+        match self.class {
+            Class::Elf32 => 52,
+            Class::Elf64 => 64,
+        }
+    }
+
+    /// `sizeof(ElfN_Phdr)`: the smallest `e_phentsize` this class allows.
+    const fn phdr_size(self) -> u64 {
+        match self.class {
+            Class::Elf32 => 32,
+            Class::Elf64 => 56,
+        }
+    }
+
+    /// The ELF header plus `n` program headers: where the code starts in a
+    /// synthetic image whose first segment carries both.
+    const fn headers(self, n: u64) -> u64 {
+        self.ehdr_size() + n * self.phdr_size()
+    }
+
+    /// Where `e_entry`, `e_phoff`, `e_ehsize`, `e_phentsize` and `e_phnum`
+    /// are.
+    const fn ehdr_fields(self) -> EhdrAt {
+        match self.class {
+            Class::Elf32 => EhdrAt {
+                entry: 24,
+                phoff: 28,
+                ehsize: 40,
+                phentsize: 42,
+                phnum: 44,
+            },
+            Class::Elf64 => EhdrAt {
+                entry: 24,
+                phoff: 32,
+                ehsize: 52,
+                phentsize: 54,
+                phnum: 56,
+            },
+        }
+    }
+
+    /// Where each field of a program header is, from the start of the entry.
+    const fn phdr_fields(self) -> PhdrAt {
+        match self.class {
+            Class::Elf32 => PhdrAt {
+                kind: 0,
+                offset: 4,
+                vaddr: 8,
+                paddr: 12,
+                filesz: 16,
+                memsz: 20,
+                flags: 24,
+                align: 28,
+            },
+            Class::Elf64 => PhdrAt {
+                kind: 0,
+                flags: 4,
+                offset: 8,
+                vaddr: 16,
+                paddr: 24,
+                filesz: 32,
+                memsz: 40,
+                align: 48,
+            },
+        }
+    }
+
+    /// One past the highest address an image of this class can name.
+    const fn space(self) -> u128 {
+        match self.class {
+            Class::Elf32 => 1 << 32,
+            Class::Elf64 => 1 << 64,
+        }
+    }
+
+    /// Read an unsigned `len`-byte field in this file's byte order.
+    fn get(self, file: &[u8], off: u64, len: u64) -> LoadResult<u64> {
+        let bytes = at(file, off, len)?;
+        let fold = |acc: u64, b: &u8| (acc << 8) | u64::from(*b);
+        Ok(match self.data {
+            Endian::Big => bytes.iter().fold(0, fold),
+            Endian::Little => bytes.iter().rev().fold(0, fold),
+        })
+    }
+
+    /// Read an address-sized field: four bytes or eight, by class.
+    fn addr(self, file: &[u8], off: u64) -> LoadResult<u64> {
+        self.get(file, off, self.word())
+    }
+
+    /// `value` as `len` bytes in this file's byte order.
+    fn bytes(self, value: u64, len: u64) -> Vec<u8> {
+        let mut out = value.to_le_bytes()[..len as usize].to_vec();
+        if self.data == Endian::Big {
+            out.reverse();
+        }
+        out
+    }
+
+    /// Write `value` as a `len`-byte field at `off`.
+    fn put(self, file: &mut [u8], off: u64, len: u64, value: u64) {
+        let off = off as usize;
+        file[off..off + len as usize].copy_from_slice(&self.bytes(value, len));
+    }
+}
+
+/// [`Elf::ehdr_fields`]: the header fields whose position depends on class.
+#[derive(Debug, Clone, Copy)]
+struct EhdrAt {
+    entry: u64,
+    phoff: u64,
+    ehsize: u64,
+    phentsize: u64,
+    phnum: u64,
+}
+
+/// [`Elf::phdr_fields`]: every field of a program header, by offset.
+#[derive(Debug, Clone, Copy)]
+struct PhdrAt {
+    kind: u64,
+    flags: u64,
+    offset: u64,
+    vaddr: u64,
+    paddr: u64,
+    filesz: u64,
+    memsz: u64,
+    align: u64,
 }
 
 const fn page_down(a: u64) -> u64 {
@@ -287,19 +475,31 @@ fn interp_path(file: &[u8], ph: &Phdr) -> LoadResult<String> {
 /// `p_vaddr` in a shared object — which is what a position-independent
 /// executable and a dynamic loader both are — is an offset from wherever the
 /// loader decided to put it.
-fn load(mem: &UserMemory, file: &[u8], machine: u16, dyn_base: u64) -> LoadResult<Image> {
+///
+/// `elf` is what the architecture says an image of its own looks like: a file
+/// of the other class or byte order is refused rather than read, because a
+/// level-3 process is the one architecture it was started as.
+fn load(mem: &UserMemory, file: &[u8], elf: &Elf, dyn_base: u64) -> LoadResult<Image> {
+    let elf = *elf;
     if at(file, 0, 4)? != b"\x7fELF" {
         return Err("ELF: bad magic — not an ELF file".to_string());
     }
-    match at(file, 4, 1)?[0] {
-        2 => {}
-        c => return Err(format!("ELF: class {c}, and this loader reads ELF64 only")),
+    let class = at(file, 4, 1)?[0];
+    if class != elf.class_byte() {
+        return Err(format!(
+            "ELF: class {class}, and this architecture's processes are {:?}",
+            elf.class
+        ));
     }
-    match at(file, 5, 1)?[0] {
-        1 => {}
-        d => return Err(format!("ELF: data encoding {d}, expected little-endian")),
+    let data = at(file, 5, 1)?[0];
+    if data != elf.data_byte() {
+        return Err(format!(
+            "ELF: data encoding {data}, and this architecture is {:?}-endian",
+            elf.data
+        ));
     }
-    let etype = u16_at(file, 16)?;
+    let half = |off: u64| elf.get(file, off, 2);
+    let etype = half(16)? as u16;
     let bias = match etype {
         ET_EXEC => 0,
         ET_DYN => dyn_base,
@@ -310,19 +510,25 @@ fn load(mem: &UserMemory, file: &[u8], machine: u16, dyn_base: u64) -> LoadResul
             ));
         }
     };
-    let em = u16_at(file, 18)?;
-    if em != machine {
-        return Err(format!("ELF: e_machine {em}, expected {machine}"));
+    let em = half(18)? as u16;
+    if em != elf.machine {
+        return Err(format!("ELF: e_machine {em}, expected {}", elf.machine));
     }
 
+    let eh = elf.ehdr_fields();
     let entry = bias
-        .checked_add(u64_at(file, 24)?)
+        .checked_add(elf.addr(file, eh.entry)?)
+        .filter(|e| u128::from(*e) < elf.space())
         .ok_or_else(|| "ELF: e_entry plus the load bias wraps the address space".to_string())?;
-    let phoff = u64_at(file, 32)?;
-    let phent = u64::from(u16_at(file, 54)?);
-    let phnum = u64::from(u16_at(file, 56)?);
-    if phent < 56 {
-        return Err(format!("ELF: e_phentsize {phent} is below Elf64_Phdr's 56"));
+    let phoff = elf.addr(file, eh.phoff)?;
+    let phent = half(eh.phentsize)?;
+    let phnum = half(eh.phnum)?;
+    if phent < elf.phdr_size() {
+        return Err(format!(
+            "ELF: e_phentsize {phent} is below {:?}'s {}-byte program header",
+            elf.class,
+            elf.phdr_size()
+        ));
     }
     if phnum == 0 {
         return Err("ELF: no program headers, so nothing to load".to_string());
@@ -332,15 +538,16 @@ fn load(mem: &UserMemory, file: &[u8], machine: u16, dyn_base: u64) -> LoadResul
 
     let mut loads: Vec<Phdr> = Vec::new();
     let mut interp: Option<String> = None;
+    let f = elf.phdr_fields();
     for i in 0..phnum {
         let base = phoff + i * phent;
         let mut ph = Phdr {
-            kind: u32_at(file, base)?,
-            flags: u32_at(file, base + 4)?,
-            offset: u64_at(file, base + 8)?,
-            vaddr: u64_at(file, base + 16)?,
-            filesz: u64_at(file, base + 32)?,
-            memsz: u64_at(file, base + 40)?,
+            kind: elf.get(file, base + f.kind, 4)? as u32,
+            flags: elf.get(file, base + f.flags, 4)? as u32,
+            offset: elf.addr(file, base + f.offset)?,
+            vaddr: elf.addr(file, base + f.vaddr)?,
+            filesz: elf.addr(file, base + f.filesz)?,
+            memsz: elf.addr(file, base + f.memsz)?,
         };
         if ph.kind == PT_INTERP {
             if interp.is_some() {
@@ -367,13 +574,15 @@ fn load(mem: &UserMemory, file: &[u8], machine: u16, dyn_base: u64) -> LoadResul
         // written in guest addresses and cannot forget to. Both additions are
         // checked: a `p_vaddr` near the top of the space plus a base is
         // precisely the wrap a hostile image reaches for, and it is a wrap the
-        // static case could not produce.
+        // static case could not produce. "The address space" is the class's:
+        // an ELF32 segment that ends above 4 GiB wraps on the machine it was
+        // built for, whatever width the arithmetic here happens to have.
         ph.vaddr = bias
             .checked_add(ph.vaddr)
             .ok_or_else(|| format!("ELF: segment {i} plus the load bias wraps"))?;
-        ph.vaddr
-            .checked_add(ph.memsz)
-            .ok_or_else(|| format!("ELF: segment {i} wraps the address space"))?;
+        if u128::from(ph.vaddr) + u128::from(ph.memsz) >= elf.space() {
+            return Err(format!("ELF: segment {i} wraps the address space"));
+        }
         loads.push(ph);
     }
     if loads.is_empty() {
@@ -567,12 +776,18 @@ enum Aux {
 /// `sp` is sixteen-byte aligned, which the RISC-V psABI requires of every
 /// stack pointer and which `_start` does not re-establish.
 ///
+/// Every slot is one of the architecture's words — `elf`'s class says how wide
+/// and its byte order which way round — because `_start` reads them with the
+/// same loads it reads any pointer with. A 32-bit process's `argv[1]` is four
+/// bytes past `argv[0]`, not eight.
+///
 /// Returns the stack pointer and the auxiliary vector as the guest will read
 /// it — every [`Aux::Bytes`] resolved to the address its bytes landed at — so
 /// a test can assert on what a real run actually handed a guest rather than
 /// on what it meant to.
 fn build_stack(
     mem: &UserMemory,
+    elf: &Elf,
     top: u64,
     argv: &[&str],
     envp: &[&str],
@@ -610,13 +825,14 @@ fn build_stack(
         + argv_ptrs.len() as u64 + 1    // argv, NULL
         + envp_ptrs.len() as u64 + 1    // envp, NULL
         + 2 * aux_pairs.len() as u64 + 2; // auxv, AT_NULL
-    let sp = (p - words * 8) & !15;
+    let width = elf.word();
+    let sp = (p - words * width) & !15;
 
     let mut w = sp;
     let word = |value: u64, w: &mut u64| -> LoadResult<()> {
-        mem.write_bytes(*w, &value.to_le_bytes())
+        mem.write_bytes(*w, &elf.bytes(value, width))
             .map_err(|e| e.to_string())?;
-        *w += 8;
+        *w += width;
         Ok(())
     };
     word(argv_ptrs.len() as u64, &mut w)?;
@@ -909,49 +1125,82 @@ trait Thread: Send + Sync + ::core::fmt::Debug {
     fn spawn(&self, sp: u64) -> Arc<dyn Thread>;
 }
 
-/// The four encodings the synthetic guests below are assembled from.
+/// The encodings the synthetic guests below are assembled from.
 ///
 /// A struct of function pointers rather than a trait, because this is a
-/// four-instruction assembler and a trait would be more ceremony than code.
-/// Registers are named by **role** — `0..6` are the syscall's arguments — so
-/// one program text assembles for both architectures and the ABI's register
-/// mapping is the only thing that differs.
+/// handful-of-instructions assembler and a trait would be more ceremony than
+/// code. Registers are named by **role** — `0..6` are the syscall's arguments
+/// — so one program text assembles for every architecture and the ABI's
+/// register mapping is the only thing that differs.
+///
+/// Every encoder returns **bytes**, in the order they sit in memory. That is
+/// the only shape that fits every instruction set rsemu has a Linux-capable
+/// core for: RISC-V and AArch64 are fixed 32-bit words, but x86 is one to
+/// fifteen bytes, Thumb and SH-4 are 16-bit halfwords (Thumb-2 mixes in 32),
+/// m68k is a stream of big-endian 16-bit words, and Xtensa is 16 or 24 bits.
+/// An encoder knows its own byte order; nothing outside it does.
+///
+/// The one rule a variable-length encoder must keep is [`li`](Asm::li)'s: its
+/// length may depend on the register but **not on the value**, because
+/// [`assemble`] lays the code out once to learn where it ends and once more
+/// with the addresses that layout produced.
 #[derive(Debug, Clone, Copy)]
 struct Asm {
-    /// Load a 64-bit constant into a role register, in a number of
-    /// instructions that does not depend on the constant, so an address
-    /// *inside* the code can be computed before the code exists.
-    li: fn(role: u32, value: u64) -> Vec<u32>,
-    /// Load the doubleword at `[base]` into role register `dst`.
-    ld: fn(dst: u32, base: u32) -> u32,
-    /// Store role register `src` to `[base]`.
-    st: fn(src: u32, base: u32) -> u32,
-    /// Reserve `[base]` and load it into `dst` — `lr.d`, `ldxr`.
-    lr: fn(dst: u32, base: u32) -> u32,
-    /// Store `src` to `[base]` **if the reservation still holds**, reporting
-    /// in `status`: zero means it stored, on both architectures.
-    sc: fn(status: u32, src: u32, base: u32) -> u32,
+    /// Load a register-width constant into a role register, in a number of
+    /// bytes that does not depend on the constant, so an address *inside* the
+    /// code can be computed before the code exists.
+    li: fn(role: u32, value: u64) -> Vec<u8>,
+    /// Load the register-width word at `[base]` into role register `dst` —
+    /// eight bytes on a 64-bit architecture, four on a 32-bit one.
+    ld: fn(dst: u32, base: u32) -> Vec<u8>,
+    /// Store role register `src` to `[base]`, the same width.
+    st: fn(src: u32, base: u32) -> Vec<u8>,
+    /// A load-reserved / store-conditional pair, where the architecture has
+    /// one. `None` where it does not, and **not faked**: x86's `LOCK CMPXCHG`
+    /// compares a *value* where a reservation watches an *address*, so a
+    /// store of the same value in between is invisible to one and fatal to
+    /// the other. A test about reservations runs on the architectures that
+    /// have them and says which it skipped.
+    reservation: Option<Reservation>,
     /// Do nothing. What a program that needs to take up time is made of.
-    nop: u32,
+    nop: &'static [u8],
     /// Send role register `r` out to the floating-point unit and back, leaving
     /// the same integer in it.
     ///
     /// Two instructions that are arithmetically a no-op and architecturally
-    /// the whole question: **is the floating-point unit on?** Both
-    /// architectures reset it to trap and both leave turning it on to the
-    /// kernel, so a level-3 consumer that forgets takes an illegal instruction
-    /// the first time a guest saves a callee-saved FP register — which is what
-    /// a third-party C program does about six syscalls in, and none of the
-    /// guests in this repository ever did.
-    fpu: fn(r: u32) -> Vec<u32>,
+    /// the whole question: **is the floating-point unit on?** Every
+    /// architecture here resets it to trap or to absent — `mstatus.FS`,
+    /// `CPACR_EL1.FPEN`, x86's `CR0.EM` and `CR4.OSFXSR` — and leaves turning
+    /// it on to the kernel, so a level-3 consumer that forgets takes an
+    /// illegal instruction the first time a guest saves a callee-saved FP
+    /// register — which is what a third-party C program does about six
+    /// syscalls in, and none of the guests in this repository ever did.
+    fpu: fn(r: u32) -> Vec<u8>,
     /// Jump to the address in role register `to`, and do not come back.
     ///
-    /// One instruction, and it is here because a program interpreter is the
-    /// only thing in a level-3 run that has to transfer control to a *second*
-    /// program. `jalr x0, 0(rs)` and `br xn`.
-    jr: fn(to: u32) -> u32,
+    /// Here because a program interpreter is the only thing in a level-3 run
+    /// that has to transfer control to a *second* program. `jalr x0, 0(rs)`,
+    /// `br xn`, `jmp r64`.
+    jr: fn(to: u32) -> Vec<u8>,
     /// The environment call.
-    syscall: u32,
+    syscall: &'static [u8],
+}
+
+/// [`Asm::reservation`]: the two halves of a load-reserved /
+/// store-conditional pair.
+#[derive(Debug, Clone, Copy)]
+struct Reservation {
+    /// Reserve `[base]` and load it into `dst` — `lr.d`, `ldxr`.
+    lr: fn(dst: u32, base: u32) -> Vec<u8>,
+    /// Store `src` to `[base]` **if the reservation still holds**, reporting
+    /// in `status`: zero means it stored, on every architecture that has one.
+    sc: fn(status: u32, src: u32, base: u32) -> Vec<u8>,
+}
+
+/// Fixed 32-bit instruction words, little-endian, as RISC-V and AArch64 lay
+/// them out in memory.
+fn le32(code: &[u32]) -> Vec<u8> {
+    code.iter().flat_map(|w| w.to_le_bytes()).collect()
 }
 
 impl Asm {
@@ -962,12 +1211,18 @@ impl Asm {
 }
 
 /// What an architecture contributes to a level-3 run.
+///
+/// The whole list, for whoever adds the next one: the ELF identity its
+/// processes have ([`Elf`]), what it tells a guest about itself (`hwcap`,
+/// `uname`), a function that builds a core in the state a Linux kernel leaves
+/// a process in (`start`, returning a [`Thread`]), and the encodings the
+/// synthetic guests are assembled from ([`Asm`]).
 #[derive(Debug, Clone, Copy)]
 struct Arch {
     /// What this is called in a test name and a diagnostic.
     name: &'static str,
-    /// `e_machine`, from the psABI.
-    machine: u16,
+    /// The class, byte order and `e_machine` of this architecture's images.
+    elf: Elf,
     /// `AT_HWCAP`. Claimed honestly: a guest reading it is asking what this
     /// core has, and a bit set here that the core does not implement is a
     /// promise the first instruction breaks.
@@ -988,6 +1243,16 @@ struct Arch {
     start: fn(mem: &Arc<UserMemory>, entry: u64, sp: u64) -> Arc<dyn Thread>,
     /// The instructions the synthetic guests are made of.
     asm: Asm,
+}
+
+impl Arch {
+    /// Ask for system call `nr` with whatever is already in the argument
+    /// registers: the number into its register, then the call instruction.
+    fn sys(&self, nr: u64) -> Vec<u8> {
+        let mut c = (self.asm.li)(Asm::NR, nr);
+        c.extend_from_slice(self.asm.syscall);
+        c
+    }
 }
 
 /// Every architecture this build can run a level-3 guest on.
@@ -1015,7 +1280,6 @@ const EM_RISCV: u16 = 243;
 #[cfg(feature = "cpu-riscv")]
 mod riscv {
     use alloc::sync::Arc;
-    use alloc::vec;
     use alloc::vec::Vec;
 
     use crate::core::exec::{ExitMask, ExitingCore};
@@ -1023,7 +1287,7 @@ mod riscv {
     use crate::cpu::riscv::csr::{Priv, status};
     use crate::cpu::riscv::{Config, Hart};
 
-    use super::{Arch, Asm, Thread, UserMemory};
+    use super::{Arch, Asm, Class, Elf, Endian, Reservation, Thread, UserMemory, le32};
 
     /// The hardware register a role maps onto: `a0`..`a5` are `x10`..`x15`,
     /// the number is in `a7` (`x17`), and a synthetic guest's scratch is `t0`.
@@ -1057,56 +1321,56 @@ mod riscv {
     }
 
     /// `ecall`.
-    const ECALL: u32 = 0x0000_0073;
+    const ECALL: [u8; 4] = 0x0000_0073u32.to_le_bytes();
 
     /// The `lui`/`addi` pair a `li` expands to. The `addi` immediate is sign
     /// extended, so the upper half is pre-compensated when the lower half's
     /// top bit is set — a fact about the encoding, not a trick.
-    fn li(role: u32, value: u64) -> Vec<u32> {
+    fn li(role: u32, value: u64) -> Vec<u8> {
         let rd = reg(role);
         let lo = (value & 0xfff) as i32;
         let lo = if lo & 0x800 != 0 { lo - 0x1000 } else { lo };
         let hi = ((value as i64 - i64::from(lo)) >> 12) as u32 & 0xf_ffff;
-        vec![lui(rd, hi), addi(rd, rd, lo)]
+        le32(&[lui(rd, hi), addi(rd, rd, lo)])
     }
 
     /// `ld rd, 0(rs1)` — I-type, opcode `0000011`, funct3 `011`.
-    fn ld(dst: u32, base: u32) -> u32 {
-        (reg(base) << 15) | (0b011 << 12) | (reg(dst) << 7) | 0b000_0011
+    fn ld(dst: u32, base: u32) -> Vec<u8> {
+        le32(&[(reg(base) << 15) | (0b011 << 12) | (reg(dst) << 7) | 0b000_0011])
     }
 
     /// `sd rs2, 0(rs1)` — S-type, opcode `0100011`, funct3 `011`. The
     /// immediate is zero, so both of its split halves are.
-    fn st(src: u32, base: u32) -> u32 {
-        (reg(src) << 20) | (reg(base) << 15) | (0b011 << 12) | 0b010_0011
+    fn st(src: u32, base: u32) -> Vec<u8> {
+        le32(&[(reg(src) << 20) | (reg(base) << 15) | (0b011 << 12) | 0b010_0011])
     }
 
     /// `lr.d rd, (rs1)` — the A extension's R-type `AMO` format, funct5
     /// `00010`, with `aq` and `rl` clear. Volume I, "Load-Reserved/Store
     /// Conditional Instructions".
-    fn lr(dst: u32, base: u32) -> u32 {
-        (0b00010 << 27) | (reg(base) << 15) | (0b011 << 12) | (reg(dst) << 7) | 0b010_1111
+    fn lr(dst: u32, base: u32) -> Vec<u8> {
+        le32(&[(0b00010 << 27) | (reg(base) << 15) | (0b011 << 12) | (reg(dst) << 7) | 0b010_1111])
     }
 
     /// `sc.d rd, rs2, (rs1)` — funct5 `00011`. `rd` is zero if the store
     /// happened and non-zero if the reservation had been broken.
-    fn sc(status: u32, src: u32, base: u32) -> u32 {
-        (0b00011 << 27)
+    fn sc(status: u32, src: u32, base: u32) -> Vec<u8> {
+        le32(&[(0b00011 << 27)
             | (reg(src) << 20)
             | (reg(base) << 15)
             | (0b011 << 12)
             | (reg(status) << 7)
-            | 0b010_1111
+            | 0b010_1111])
     }
 
     /// `jalr x0, 0(rs1)` — I-type, opcode `1100111`, and with `rd = x0` the
     /// return address is discarded, which is what makes it a plain jump.
-    fn jr(to: u32) -> u32 {
-        (reg(to) << 15) | 0b110_0111
+    fn jr(to: u32) -> Vec<u8> {
+        le32(&[(reg(to) << 15) | 0b110_0111])
     }
 
     /// `nop`, which is `addi x0, x0, 0`.
-    const NOP: u32 = 0x0000_0013;
+    const NOP: [u8; 4] = 0x0000_0013u32.to_le_bytes();
 
     /// `fcvt.d.l f0, rs1` then `fcvt.l.d rd, f0`, both rounding to zero — an
     /// integer out through the D extension and back unchanged.
@@ -1115,12 +1379,12 @@ mod riscv {
     /// Instructions" and its double-precision counterpart: funct7 `1101001`
     /// is `FCVT.D.*` and `1100001` is `FCVT.*.D`, with `rs2 = 00010`
     /// selecting the signed 64-bit integer form.
-    fn fpu(role: u32) -> Vec<u32> {
+    fn fpu(role: u32) -> Vec<u8> {
         let r = reg(role);
-        vec![
+        le32(&[
             (0b110_1001 << 25) | (0b00010 << 20) | (r << 15) | 0b101_0011,
             (0b110_0001 << 25) | (0b00010 << 20) | (0b001 << 12) | (r << 7) | 0b101_0011,
-        ]
+        ])
     }
 
     /// One RISC-V guest thread: a hart, and the map it shares with its
@@ -1232,7 +1496,11 @@ mod riscv {
 
     pub(super) const ARCH: Arch = Arch {
         name: "riscv64",
-        machine: super::EM_RISCV,
+        elf: Elf {
+            class: Class::Elf64,
+            data: Endian::Little,
+            machine: super::EM_RISCV,
+        },
         hwcap: HWCAP,
         uname: "riscv64",
         #[cfg(feature = "std")]
@@ -1242,12 +1510,11 @@ mod riscv {
             li,
             ld,
             st,
-            lr,
-            sc,
-            nop: NOP,
+            reservation: Some(Reservation { lr, sc }),
+            nop: &NOP,
             fpu,
             jr,
-            syscall: ECALL,
+            syscall: &ECALL,
         },
     };
 }
@@ -1259,7 +1526,6 @@ mod riscv {
 #[cfg(feature = "cpu-arm-a64")]
 mod a64 {
     use alloc::sync::Arc;
-    use alloc::vec;
     use alloc::vec::Vec;
 
     use crate::core::exec::{ExitMask, ExitingCore};
@@ -1267,7 +1533,7 @@ mod a64 {
     use crate::cpu::arm::a64::sysreg::El;
     use crate::cpu::arm::a64::{Config, Cpu};
 
-    use super::{Arch, Asm, Thread, UserMemory};
+    use super::{Arch, Asm, Class, Elf, Endian, Reservation, Thread, UserMemory, le32};
 
     /// The hardware register a role maps onto. The arguments already *are*
     /// `x0`..`x5`; the number is `x8` and a synthetic guest's scratch is `x9`.
@@ -1301,14 +1567,14 @@ mod a64 {
     const HWCAP_ATOMICS: u64 = 1 << 8;
 
     /// `svc #0`.
-    const SVC: u32 = 0xd400_0001;
+    const SVC: [u8; 4] = 0xd400_0001u32.to_le_bytes();
 
     /// A 64-bit constant, as `movz` plus three `movk` — always four
     /// instructions, whatever the constant, which is what lets a synthetic
     /// guest compute an address inside its own code.
-    fn li(role: u32, value: u64) -> Vec<u32> {
+    fn li(role: u32, value: u64) -> Vec<u8> {
         let rd = reg(role);
-        (0..4u32)
+        let words: Vec<u32> = (0..4u32)
             .map(|hw| {
                 let imm = ((value >> (hw * 16)) & 0xffff) as u32;
                 // `movz` for the first halfword (it zeroes the rest), `movk`
@@ -1316,38 +1582,39 @@ mod a64 {
                 let op = if hw == 0 { 0xd280_0000 } else { 0xf280_0000 };
                 op | (hw << 21) | (imm << 5) | rd
             })
-            .collect()
+            .collect();
+        le32(&words)
     }
 
     /// `ldr xt, [xn]` — the unsigned-offset form with a zero offset.
-    fn ld(dst: u32, base: u32) -> u32 {
-        0xf940_0000 | (reg(base) << 5) | reg(dst)
+    fn ld(dst: u32, base: u32) -> Vec<u8> {
+        le32(&[0xf940_0000 | (reg(base) << 5) | reg(dst)])
     }
 
     /// `str xt, [xn]`, likewise.
-    fn st(src: u32, base: u32) -> u32 {
-        0xf900_0000 | (reg(base) << 5) | reg(src)
+    fn st(src: u32, base: u32) -> Vec<u8> {
+        le32(&[0xf900_0000 | (reg(base) << 5) | reg(src)])
     }
 
     /// `ldxr xt, [xn]` — DDI 0487's Load/store exclusive, size `11`, `Rs` and
     /// `Rt2` both `0b11111` because this is the non-pair, non-acquire form.
-    fn lr(dst: u32, base: u32) -> u32 {
-        0xc85f_7c00 | (reg(base) << 5) | reg(dst)
+    fn lr(dst: u32, base: u32) -> Vec<u8> {
+        le32(&[0xc85f_7c00 | (reg(base) << 5) | reg(dst)])
     }
 
     /// `stxr ws, xt, [xn]` — the same encoding with `L` clear and `Rs` naming
     /// the 32-bit register the result lands in: zero if it stored.
-    fn sc(status: u32, src: u32, base: u32) -> u32 {
-        0xc800_7c00 | (reg(status) << 16) | (reg(base) << 5) | reg(src)
+    fn sc(status: u32, src: u32, base: u32) -> Vec<u8> {
+        le32(&[0xc800_7c00 | (reg(status) << 16) | (reg(base) << 5) | reg(src)])
     }
 
     /// `br xn` — DDI 0487's unconditional branch to register.
-    fn jr(to: u32) -> u32 {
-        0xd61f_0000 | (reg(to) << 5)
+    fn jr(to: u32) -> Vec<u8> {
+        le32(&[0xd61f_0000 | (reg(to) << 5)])
     }
 
     /// `nop`.
-    const NOP: u32 = 0xd503_201f;
+    const NOP: [u8; 4] = 0xd503_201fu32.to_le_bytes();
 
     /// `scvtf d0, xn` then `fcvtzs xn, d0` — DDI 0487's "Conversion between
     /// floating-point and integer" scalar forms, `type = 01` (double) with
@@ -1356,9 +1623,9 @@ mod a64 {
     /// The *scalar* encodings, deliberately: the Advanced SIMD ones that do
     /// the same arithmetic are a different group and one of them is what a
     /// real Lua stopped on.
-    fn fpu(role: u32) -> Vec<u32> {
+    fn fpu(role: u32) -> Vec<u8> {
         let r = reg(role);
-        vec![0x9e62_0000 | (r << 5), 0x9e78_0000 | r]
+        le32(&[0x9e62_0000 | (r << 5), 0x9e78_0000 | r])
     }
 
     /// One AArch64 guest thread.
@@ -1494,18 +1761,23 @@ mod a64 {
         li,
         ld,
         st,
-        lr,
-        sc,
-        nop: NOP,
+        reservation: Some(Reservation { lr, sc }),
+        nop: &NOP,
         fpu,
         jr,
-        syscall: SVC,
+        syscall: &SVC,
+    };
+
+    /// `EM_AARCH64`, a 64-bit little-endian image.
+    const ELF: Elf = Elf {
+        class: Class::Elf64,
+        data: Endian::Little,
+        machine: 183,
     };
 
     pub(super) const ARCH: Arch = Arch {
         name: "aarch64",
-        // `EM_AARCH64`.
-        machine: 183,
+        elf: ELF,
         hwcap: HWCAP,
         uname: "aarch64",
         #[cfg(feature = "std")]
@@ -1528,7 +1800,7 @@ mod a64 {
     #[cfg(feature = "std")]
     pub(super) const ARCH_LSE: Arch = Arch {
         name: "aarch64+lse",
-        machine: 183,
+        elf: ELF,
         hwcap: HWCAP | HWCAP_ATOMICS,
         uname: "aarch64",
         suffix: "aarch64",
@@ -2034,7 +2306,7 @@ impl Kernel {
             // is the *accurate* path here rather than a degraded one, and
             // implementing the call would mean inventing a second, richer
             // description of a core that already describes itself once.
-            nr::RISCV_HWPROBE if self.arch.machine == EM_RISCV => -errno::NOSYS,
+            nr::RISCV_HWPROBE if self.arch.elf.machine == EM_RISCV => -errno::NOSYS,
             other => {
                 if !self.refused.contains(&other) {
                     self.refused.push(other);
@@ -3183,7 +3455,7 @@ fn run(
     // the two cannot collide however much the guest allocates.
     mem.set_placement(PAGE_SIZE, STACK_TOP - STACK_SIZE)
         .map_err(|e| e.to_string())?;
-    let image = load(&mem, file, arch.machine, PIE_BASE)?;
+    let image = load(&mem, file, &arch.elf, PIE_BASE)?;
     // `PT_INTERP` names a file, and finding a file is the *policy's* job: it
     // is looked up in what the harness staged and nowhere else, so an image
     // asking for `/lib/ld-linux-aarch64.so.1` gets it only if this run was
@@ -3196,7 +3468,7 @@ fn run(
                      a level-3 process's namespace is exactly what it was given"
                 )
             })?;
-            let img = load(&mem, &bytes, arch.machine, INTERP_BASE)?;
+            let img = load(&mem, &bytes, &arch.elf, INTERP_BASE)?;
             if let Some(deeper) = &img.interp {
                 return Err(format!(
                     "ELF: the interpreter {path} asks for an interpreter of its \
@@ -3230,6 +3502,7 @@ fn run(
     execfn.push(0);
     let (sp, auxv) = build_stack(
         &mem,
+        &arch.elf,
         STACK_TOP,
         argv,
         envp,
@@ -3325,10 +3598,6 @@ fn run(
 // four encodings in [`Asm`]. One program text, two instruction sets: that is
 // the cheapest possible statement of what a level-3 seam is supposed to be.
 
-fn words(code: &[u32]) -> Vec<u8> {
-    code.iter().flat_map(|w| w.to_le_bytes()).collect()
-}
-
 /// One segment of a synthetic image.
 struct Seg {
     vaddr: u64,
@@ -3375,54 +3644,76 @@ impl Link {
     };
 }
 
-/// Assemble a real ELF64 file: a header, a program header table inside the
-/// first segment (which is where a real linker puts it, and what makes
-/// `AT_PHDR` derivable), and the segments' bytes at page-congruent offsets.
+/// Assemble a real ELF file of `elf`'s class and byte order: a header, a
+/// program header table inside the first segment (which is where a real
+/// linker puts it, and what makes `AT_PHDR` derivable), and the segments'
+/// bytes at page-congruent offsets.
 ///
 /// `interp` adds a `PT_INTERP` naming it, placed immediately after the
 /// program header table so it lands inside the first segment — which is where
 /// a real linker puts `.interp` and for the same reason.
-fn elf64(entry: u64, machine: u16, etype: u16, segs: &[Seg], interp: Option<&str>) -> Vec<u8> {
-    let phoff = 64u64;
-    let phent = 56u64;
+fn elf_file(elf: &Elf, entry: u64, etype: u16, segs: &[Seg], interp: Option<&str>) -> Vec<u8> {
+    let elf = *elf;
+    let (eh, f, w) = (elf.ehdr_fields(), elf.phdr_fields(), elf.word());
+    let phoff = elf.ehdr_size();
+    let phent = elf.phdr_size();
     let phnum = segs.len() as u64 + u64::from(interp.is_some());
     let mut file = vec![0u8; (phoff + phent * phnum) as usize];
 
     file[..4].copy_from_slice(b"\x7fELF");
-    file[4] = 2; // ELFCLASS64
-    file[5] = 1; // ELFDATA2LSB
+    file[4] = elf.class_byte();
+    file[5] = elf.data_byte();
     file[6] = 1; // EV_CURRENT
-    file[16..18].copy_from_slice(&etype.to_le_bytes());
-    file[18..20].copy_from_slice(&machine.to_le_bytes());
-    file[20..24].copy_from_slice(&1u32.to_le_bytes());
-    file[24..32].copy_from_slice(&entry.to_le_bytes());
-    file[32..40].copy_from_slice(&phoff.to_le_bytes());
-    file[52..54].copy_from_slice(&64u16.to_le_bytes());
-    file[54..56].copy_from_slice(&(phent as u16).to_le_bytes());
-    file[56..58].copy_from_slice(&(phnum as u16).to_le_bytes());
+    elf.put(&mut file, 16, 2, u64::from(etype));
+    elf.put(&mut file, 18, 2, u64::from(elf.machine));
+    elf.put(&mut file, 20, 4, 1); // e_version
+    elf.put(&mut file, eh.entry, w, entry);
+    elf.put(&mut file, eh.phoff, w, phoff);
+    elf.put(&mut file, eh.ehsize, 2, elf.ehdr_size());
+    elf.put(&mut file, eh.phentsize, 2, phent);
+    elf.put(&mut file, eh.phnum, 2, phnum);
+
+    let phdr = |file: &mut Vec<u8>, i: u64, h: [u64; 8]| {
+        let at = phoff + phent * i;
+        let [kind, flags, offset, vaddr, filesz, memsz, align, _] = h;
+        elf.put(file, at + f.kind, 4, kind);
+        elf.put(file, at + f.flags, 4, flags);
+        elf.put(file, at + f.offset, w, offset);
+        elf.put(file, at + f.vaddr, w, vaddr);
+        elf.put(file, at + f.paddr, w, vaddr);
+        elf.put(file, at + f.filesz, w, filesz);
+        elf.put(file, at + f.memsz, w, memsz);
+        elf.put(file, at + f.align, w, align);
+    };
 
     if let Some(path) = interp {
         let off = file.len() as u64;
         file.extend_from_slice(path.as_bytes());
         file.push(0);
         let len = path.len() as u64 + 1;
-        // The code follows, and an instruction is four bytes on both
-        // architectures. A linker aligns `.text` for the same reason; here it
-        // is the difference between running and an unaligned-fetch trap that
-        // says nothing about why.
+        // The code follows, and an instruction is four bytes on the
+        // fixed-width architectures. A linker aligns `.text` for the same
+        // reason; here it is the difference between running and an
+        // unaligned-fetch trap that says nothing about why.
         while !file.len().is_multiple_of(4) {
             file.push(0);
         }
-        let ph = (phoff + phent * segs.len() as u64) as usize;
-        file[ph..ph + 4].copy_from_slice(&PT_INTERP.to_le_bytes());
-        file[ph + 4..ph + 8].copy_from_slice(&PF_R.to_le_bytes());
-        file[ph + 8..ph + 16].copy_from_slice(&off.to_le_bytes());
         let va = segs[0].vaddr + off;
-        file[ph + 16..ph + 24].copy_from_slice(&va.to_le_bytes());
-        file[ph + 24..ph + 32].copy_from_slice(&va.to_le_bytes());
-        file[ph + 32..ph + 40].copy_from_slice(&len.to_le_bytes());
-        file[ph + 40..ph + 48].copy_from_slice(&len.to_le_bytes());
-        file[ph + 48..ph + 56].copy_from_slice(&1u64.to_le_bytes());
+        let i = segs.len() as u64;
+        phdr(
+            &mut file,
+            i,
+            [
+                u64::from(PT_INTERP),
+                u64::from(PF_R),
+                off,
+                va,
+                len,
+                len,
+                1,
+                0,
+            ],
+        );
     }
 
     for (i, seg) in segs.iter().enumerate() {
@@ -3451,15 +3742,20 @@ fn elf64(entry: u64, machine: u16, etype: u16, segs: &[Seg], interp: Option<&str
         } else {
             seg.data.len() as u64
         };
-        let ph = (phoff + phent * i as u64) as usize;
-        file[ph..ph + 4].copy_from_slice(&PT_LOAD.to_le_bytes());
-        file[ph + 4..ph + 8].copy_from_slice(&seg.flags.to_le_bytes());
-        file[ph + 8..ph + 16].copy_from_slice(&offset.to_le_bytes());
-        file[ph + 16..ph + 24].copy_from_slice(&seg.vaddr.to_le_bytes());
-        file[ph + 24..ph + 32].copy_from_slice(&seg.vaddr.to_le_bytes());
-        file[ph + 32..ph + 40].copy_from_slice(&filesz.to_le_bytes());
-        file[ph + 40..ph + 48].copy_from_slice(&seg.memsz.max(filesz).to_le_bytes());
-        file[ph + 48..ph + 56].copy_from_slice(&PAGE_SIZE.to_le_bytes());
+        phdr(
+            &mut file,
+            i as u64,
+            [
+                u64::from(PT_LOAD),
+                u64::from(seg.flags),
+                offset,
+                seg.vaddr,
+                filesz,
+                seg.memsz.max(filesz),
+                PAGE_SIZE,
+                0,
+            ],
+        );
     }
     file
 }
@@ -3471,39 +3767,38 @@ const BASE: u64 = 0x1_0000;
 /// handed the address the code will end up at.
 ///
 /// Two passes, because a program that names an address inside itself cannot
-/// know it until the code is as long as it is going to be. Both architectures'
-/// `li` emits a fixed number of instructions whatever the constant, so the
-/// second pass is the same length as the first — and that is asserted rather
-/// than assumed, because the day it stops being true is the day the message
-/// address silently points into the middle of an instruction.
+/// know it until the code is as long as it is going to be. Every
+/// architecture's `li` emits a fixed number of bytes whatever the constant, so
+/// the second pass is the same length as the first — and that is asserted
+/// rather than assumed, because the day it stops being true is the day the
+/// message address silently points into the middle of an instruction.
 fn assemble(
     arch: &Arch,
     link: Link,
     interp: Option<&str>,
-    body: impl Fn(u64) -> Vec<u32>,
+    body: impl Fn(u64) -> Vec<u8>,
     tail: &[u8],
 ) -> Vec<u8> {
     // The ELF header, the program header table — one entry, plus one more if
     // there is a `PT_INTERP` — and then the interpreter's path.
-    let header =
-        (64 + 56 * (1 + interp.is_some() as u64) + interp.map_or(0, |s| s.len() as u64 + 1))
-            .next_multiple_of(4);
+    let header = (arch.elf.headers(1 + interp.is_some() as u64)
+        + interp.map_or(0, |s| s.len() as u64 + 1))
+    .next_multiple_of(4);
     let first = body(0);
     // `body` is handed the address the code will be at once it is *loaded*,
     // which for a position-independent image is not the address `p_vaddr`
     // says. `e_entry` is the link-time one, because that is what the file
     // records and what the loader adds its bias to.
-    let code = body(link.at + header + first.len() as u64 * 4);
+    let mut data = body(link.at + header + first.len() as u64);
     assert_eq!(
-        code.len(),
+        data.len(),
         first.len(),
         "an address inside the code moved the code"
     );
-    let mut data = words(&code);
     data.extend_from_slice(tail);
-    elf64(
+    elf_file(
+        &arch.elf,
         link.vaddr + header,
-        arch.machine,
         link.etype,
         &[Seg {
             vaddr: link.vaddr,
@@ -3515,7 +3810,7 @@ fn assemble(
     )
 }
 
-/// `write(1, msg, len)` then `exit_group(0)`, as a complete ELF64 file.
+/// `write(1, msg, len)` then `exit_group(0)`, as a complete ELF file.
 fn hello_elf(arch: &Arch, message: &[u8]) -> Vec<u8> {
     hello_linked(arch, Link::EXEC, None, message)
 }
@@ -3534,11 +3829,9 @@ fn hello_linked(arch: &Arch, link: Link, interp: Option<&str>, message: &[u8]) -
             c.extend((asm.li)(0, 1)); // fd 1
             c.extend((asm.li)(1, msg_at));
             c.extend((asm.li)(2, len));
-            c.extend((asm.li)(Asm::NR, nr::WRITE));
-            c.push(asm.syscall);
+            c.extend(arch.sys(nr::WRITE));
             c.extend((asm.li)(0, 0));
-            c.extend((asm.li)(Asm::NR, nr::EXIT_GROUP));
-            c.push(asm.syscall);
+            c.extend(arch.sys(nr::EXIT_GROUP));
             c
         },
         message,
@@ -3571,9 +3864,10 @@ fn a_real_elf_file_loads_and_runs_with_no_toolchain() {
 
 #[test]
 fn a_guest_may_use_the_floating_point_unit_from_its_first_instruction() {
-    // **The unit is off at reset on both architectures**, and turning it on is
-    // a decision a Linux kernel makes for a process it is about to enter —
-    // `CPACR_EL1.FPEN` on AArch64, `mstatus.FS` on RISC-V. Level 3 has no
+    // **The unit is off at reset on every architecture here**, and turning it
+    // on is a decision a Linux kernel makes for a process it is about to enter
+    // — `CPACR_EL1.FPEN` on AArch64, `mstatus.FS` on RISC-V, `CR0.EM` and
+    // `CR4.OSFXSR` on x86. Level 3 has no
     // guest kernel to take the trap and enable it lazily, so this consumer
     // establishes it up front, and this is the test that says so.
     //
@@ -3593,8 +3887,7 @@ fn a_guest_may_use_the_floating_point_unit_from_its_first_instruction() {
             move |_| {
                 let mut c = (asm.li)(0, 42);
                 c.extend((asm.fpu)(0));
-                c.extend((asm.li)(Asm::NR, nr::EXIT_GROUP));
-                c.push(asm.syscall);
+                c.extend(arch.sys(nr::EXIT_GROUP));
                 c
             },
             b"",
@@ -3617,24 +3910,23 @@ fn p_memsz_beyond_p_filesz_is_zeroed() {
     let bss_base = 0x2_0000u64;
     for arch in ARCHES {
         let asm = arch.asm;
-        let text = 64 + 56 * 2;
+        let text = arch.elf.headers(2);
         let code = {
             let mut c = Vec::new();
             c.extend((asm.li)(Asm::TMP, bss_base + 0x800));
-            c.push((asm.ld)(0, Asm::TMP));
-            c.extend((asm.li)(Asm::NR, nr::EXIT_GROUP));
-            c.push(asm.syscall);
+            c.extend((asm.ld)(0, Asm::TMP));
+            c.extend(arch.sys(nr::EXIT_GROUP));
             c
         };
-        let file = elf64(
+        let file = elf_file(
+            &arch.elf,
             BASE + text,
-            arch.machine,
             ET_EXEC,
             &[
                 Seg {
                     vaddr: BASE,
                     flags: PF_R | PF_X,
-                    data: words(&code),
+                    data: code,
                     memsz: 0,
                 },
                 Seg {
@@ -3652,7 +3944,7 @@ fn p_memsz_beyond_p_filesz_is_zeroed() {
         // And the *initialised* half of the same segment survived: the zeroing
         // covers `p_filesz..p_memsz` and not a byte below it.
         let mem = UserMemory::new(48);
-        let image = load(&mem, &file, arch.machine, PIE_BASE).unwrap();
+        let image = load(&mem, &file, &arch.elf, PIE_BASE).unwrap();
         let mut buf = [0u8; 8];
         mem.read_bytes(bss_base, &mut buf).unwrap();
         assert_eq!(buf, [0x5a; 8]);
@@ -3665,7 +3957,7 @@ fn segments_get_the_permissions_their_flags_asked_for() {
     for arch in ARCHES {
         let mem = UserMemory::new(48);
         let file = hello_elf(arch, b"x");
-        load(&mem, &file, arch.machine, PIE_BASE).unwrap();
+        load(&mem, &file, &arch.elf, PIE_BASE).unwrap();
         let maps = mem.mappings();
         assert_eq!(maps.len(), 1, "one segment, one range: {maps:?}");
         assert_eq!(maps[0].prot, Prot::RX);
@@ -3683,17 +3975,17 @@ fn two_segments_sharing_a_page_get_the_union_of_their_permissions() {
     // second erase the first; taking the union of their page ranges and of
     // their flags is what a page-granular map can actually express.
     for arch in ARCHES {
-        let text = 64 + 56 * 2;
+        let text = arch.elf.headers(2);
         let first = (arch.asm.li)(0, 0);
-        let file = elf64(
+        let file = elf_file(
+            &arch.elf,
             BASE + text,
-            arch.machine,
             ET_EXEC,
             &[
                 Seg {
                     vaddr: BASE,
                     flags: PF_R | PF_X,
-                    data: words(&first),
+                    data: first.clone(),
                     memsz: 0,
                 },
                 Seg {
@@ -3706,7 +3998,7 @@ fn two_segments_sharing_a_page_get_the_union_of_their_permissions() {
             None,
         );
         let mem = UserMemory::new(48);
-        load(&mem, &file, arch.machine, PIE_BASE).unwrap();
+        load(&mem, &file, &arch.elf, PIE_BASE).unwrap();
         let maps = mem.mappings();
         assert_eq!(maps[0].base, BASE);
         assert_eq!(
@@ -3717,11 +4009,7 @@ fn two_segments_sharing_a_page_get_the_union_of_their_permissions() {
         // Both segments' bytes are there: neither mapping wiped the other.
         let mut buf = [0u8; 4];
         mem.read_bytes(BASE + text, &mut buf).unwrap();
-        assert_eq!(
-            u32::from_le_bytes(buf),
-            first[0],
-            "the first segment's code"
-        );
+        assert_eq!(buf[..], first[..4], "the first segment's code");
         mem.read_bytes(BASE + 0xf00, &mut buf).unwrap();
         assert_eq!(buf, [0x11; 4], "the second segment's data");
     }
@@ -3764,13 +4052,14 @@ fn a_fetch_from_a_mapping_that_forbids_execution_is_refused() {
         // 1. An image whose only `PT_LOAD` is `rw-`.
         let message = b"ran out of a mapping that never asked to be executable";
         let mut file = hello_elf(arch, message);
-        // `p_flags` is at offset 4 of the first program header, and the
-        // program header table starts at 64. One word: the whole difference
-        // between this file and the one every test above runs.
-        file[68..72].copy_from_slice(&(PF_R | PF_W).to_le_bytes());
+        // `p_flags` of the first program header, which starts right after the
+        // ELF header. One word: the whole difference between this file and
+        // the one every test above runs.
+        let flags = arch.elf.ehdr_size() + arch.elf.phdr_fields().flags;
+        arch.elf.put(&mut file, flags, 4, u64::from(PF_R | PF_W));
 
         let mem = UserMemory::new(48);
-        load(&mem, &file, arch.machine, PIE_BASE).unwrap();
+        load(&mem, &file, &arch.elf, PIE_BASE).unwrap();
         let maps = mem.mappings();
         assert_eq!(
             maps[0].prot,
@@ -3814,18 +4103,15 @@ fn a_fetch_from_a_mapping_that_forbids_execution_is_refused() {
                 c.extend((asm.li)(0, BASE));
                 c.extend((asm.li)(1, PAGE_SIZE));
                 c.extend((asm.li)(2, mm::PROT_READ));
-                c.extend((asm.li)(Asm::NR, nr::MPROTECT));
-                c.push(asm.syscall);
+                c.extend(arch.sys(nr::MPROTECT));
                 // Everything from here is fetched out of a range that no
                 // longer permits execution.
                 c.extend((asm.li)(0, 1));
                 c.extend((asm.li)(1, msg_at));
                 c.extend((asm.li)(2, len));
-                c.extend((asm.li)(Asm::NR, nr::WRITE));
-                c.push(asm.syscall);
+                c.extend(arch.sys(nr::WRITE));
                 c.extend((asm.li)(0, 0));
-                c.extend((asm.li)(Asm::NR, nr::EXIT_GROUP));
-                c.push(asm.syscall);
+                c.extend(arch.sys(nr::EXIT_GROUP));
                 c
             },
             message,
@@ -3858,15 +4144,17 @@ fn at_phdr_points_at_the_program_headers_in_guest_memory() {
     for arch in ARCHES {
         let mem = UserMemory::new(48);
         let file = hello_elf(arch, b"x");
-        let image = load(&mem, &file, arch.machine, PIE_BASE).unwrap();
-        assert_eq!(image.phdr, BASE + 64);
-        assert_eq!(image.phent, 56);
+        let (eh, ph) = (arch.elf.ehdr_size(), arch.elf.phdr_size());
+        let image = load(&mem, &file, &arch.elf, PIE_BASE).unwrap();
+        assert_eq!(image.phdr, BASE + eh);
+        assert_eq!(image.phent, ph);
         assert_eq!(image.phnum, 1);
         // The bytes at that guest address are the program header table itself
         // — the check that catches a malformed auxv before a guest faults.
-        let mut buf = [0u8; 56];
+        let table = |n: u64| eh as usize..(eh + n * ph) as usize;
+        let mut buf = vec![0u8; ph as usize];
         mem.read_bytes(image.phdr, &mut buf).unwrap();
-        assert_eq!(&buf[..], &file[64..64 + 56]);
+        assert_eq!(&buf[..], &file[table(1)]);
 
         // And the same for a position-independent image, where `AT_PHDR` has
         // to carry the bias too. A dynamic loader reaches its own
@@ -3874,21 +4162,30 @@ fn at_phdr_points_at_the_program_headers_in_guest_memory() {
         // somebody else's code rather than the guest's.
         let mem = UserMemory::new(48);
         let file = hello_linked(arch, Link::PIE, Some(SYNTHETIC_INTERP), b"x");
-        let image = load(&mem, &file, arch.machine, PIE_BASE).unwrap();
-        assert_eq!(image.phdr, PIE_BASE + 64);
+        let image = load(&mem, &file, &arch.elf, PIE_BASE).unwrap();
+        assert_eq!(image.phdr, PIE_BASE + eh);
         assert_eq!(image.phnum, 2, "one PT_LOAD and one PT_INTERP");
-        let mut buf = [0u8; 112];
+        let mut buf = vec![0u8; 2 * ph as usize];
         mem.read_bytes(image.phdr, &mut buf).unwrap();
-        assert_eq!(&buf[..], &file[64..64 + 112]);
+        assert_eq!(&buf[..], &file[table(2)]);
     }
 }
 
 #[test]
 fn a_hostile_or_wrong_image_is_refused_rather_than_mapped() {
-    /// `EM_386`, which is never the architecture under test.
-    const SOMEBODY_ELSE: u16 = 3;
-
     for arch in ARCHES {
+        // The corruptions below are written at `Elf64_Ehdr` and `Elf64_Phdr`
+        // offsets in little-endian. Said here rather than discovered: a
+        // 32-bit or big-endian architecture needs its own table of them, and
+        // without this line it would silently patch the wrong bytes.
+        assert_eq!(
+            (arch.elf.class, arch.elf.data),
+            (Class::Elf64, Endian::Little),
+            "{}: this test's offsets are ELF64 little-endian ones",
+            arch.name
+        );
+        // `EM_386`, or `EM_X86_64` if the architecture under test is the 386.
+        let somebody_else: u16 = if arch.elf.machine == 3 { 62 } else { 3 };
         let mem = || UserMemory::new(48);
         let ok = hello_elf(arch, b"x");
 
@@ -3915,7 +4212,7 @@ fn a_hostile_or_wrong_image_is_refused_rather_than_mapped() {
             }),
             ("e_machine", {
                 let mut f = ok.clone();
-                f[18..20].copy_from_slice(&SOMEBODY_ELSE.to_le_bytes());
+                f[18..20].copy_from_slice(&somebody_else.to_le_bytes());
                 f
             }),
             ("e_phentsize", {
@@ -3983,7 +4280,7 @@ fn a_hostile_or_wrong_image_is_refused_rather_than_mapped() {
         ];
         for (what, bytes) in cases {
             let m = mem();
-            let err = load(&m, bytes, arch.machine, PIE_BASE)
+            let err = load(&m, bytes, &arch.elf, PIE_BASE)
                 .expect_err(&format!("{}: {what} should have been refused", arch.name));
             assert!(err.starts_with("ELF:"), "{what}: {err}");
         }
@@ -4028,10 +4325,9 @@ fn interp_elf(arch: &Arch, exec_entry: u64) -> Vec<u8> {
             c.extend((asm.li)(0, 1));
             c.extend((asm.li)(1, msg_at));
             c.extend((asm.li)(2, msg.len() as u64));
-            c.extend((asm.li)(Asm::NR, nr::WRITE));
-            c.push(asm.syscall);
+            c.extend(arch.sys(nr::WRITE));
             c.extend((asm.li)(Asm::TMP, exec_entry));
-            c.push((asm.jr)(Asm::TMP));
+            c.extend((asm.jr)(Asm::TMP));
             c
         },
         msg,
@@ -4042,7 +4338,7 @@ fn interp_elf(arch: &Arch, exec_entry: u64) -> Vec<u8> {
 /// anywhere that matters.
 fn entry_of(arch: &Arch, file: &[u8]) -> u64 {
     let scratch = UserMemory::new(48);
-    load(&scratch, file, arch.machine, PIE_BASE)
+    load(&scratch, file, &arch.elf, PIE_BASE)
         .expect("a well-formed image")
         .entry
 }
@@ -4063,11 +4359,11 @@ fn a_position_independent_executable_runs_at_the_base_the_loader_chose() {
         // Every `p_vaddr` in this image is zero-based, so a loader that
         // ignored the bias would map over the null page and run nothing.
         let mem = UserMemory::new(48);
-        let image = load(&mem, &file, arch.machine, PIE_BASE).unwrap();
+        let image = load(&mem, &file, &arch.elf, PIE_BASE).unwrap();
         assert_eq!(image.base, PIE_BASE, "{}", arch.name);
         assert_eq!(
             image.phdr,
-            PIE_BASE + 64,
+            PIE_BASE + arch.elf.ehdr_size(),
             "{}: AT_PHDR is biased too",
             arch.name
         );
@@ -4118,8 +4414,13 @@ fn the_auxiliary_vector_describes_the_program_and_the_interpreter_apart() {
         // is the only way it can find the program it is there to link.
         assert_eq!(aux(auxv::BASE), INTERP_BASE, "{}", arch.name);
         assert_eq!(aux(auxv::ENTRY), exec_entry, "{}", arch.name);
-        assert_eq!(aux(auxv::PHDR), PIE_BASE + 64, "{}", arch.name);
-        assert_eq!(aux(auxv::PHENT), 56, "{}", arch.name);
+        assert_eq!(
+            aux(auxv::PHDR),
+            PIE_BASE + arch.elf.ehdr_size(),
+            "{}",
+            arch.name
+        );
+        assert_eq!(aux(auxv::PHENT), arch.elf.phdr_size(), "{}", arch.name);
         assert_eq!(aux(auxv::PHNUM), 2, "{}: PT_LOAD and PT_INTERP", arch.name);
         // That the bytes at `AT_PHDR` really are the program header table is
         // `at_phdr_points_at_the_program_headers_in_guest_memory` above,
@@ -4149,6 +4450,16 @@ fn a_static_program_is_told_its_interpreter_base_is_zero() {
 fn a_hostile_interpreter_is_refused_rather_than_entered() {
     for arch in ARCHES {
         let (exec, _) = dynamic_pair(arch);
+        // The header surgery below is at ELF64 little-endian offsets; see the
+        // same assertion in `a_hostile_or_wrong_image_is_refused_rather_than_mapped`.
+        assert_eq!(
+            (arch.elf.class, arch.elf.data),
+            (Class::Elf64, Endian::Little),
+            "{}: this test's offsets are ELF64 little-endian ones",
+            arch.name
+        );
+        // `EM_386`, or `EM_X86_64` if the architecture under test is the 386.
+        let somebody_else: u16 = if arch.elf.machine == 3 { 62 } else { 3 };
 
         // The `PT_INTERP` phdr is the second one, so its fields are at
         // 64 + 56 + the `Elf64_Phdr` offsets.
@@ -4168,7 +4479,7 @@ fn a_hostile_interpreter_is_refused_rather_than_entered() {
             ("not an ELF", b"#!/bin/sh\n".to_vec()),
             ("another architecture", {
                 let mut f = interp_elf(arch, 0x1000);
-                f[18..20].copy_from_slice(&3u16.to_le_bytes());
+                f[18..20].copy_from_slice(&somebody_else.to_le_bytes());
                 f
             }),
             ("an interpreter of its own", {
@@ -4180,8 +4491,7 @@ fn a_hostile_interpreter_is_refused_rather_than_entered() {
                     Some(SYNTHETIC_INTERP),
                     move |_| {
                         let mut c = (asm.li)(0, 0);
-                        c.extend((asm.li)(Asm::NR, nr::EXIT_GROUP));
-                        c.push(asm.syscall);
+                        c.extend(arch.sys(nr::EXIT_GROUP));
                         c
                     },
                     b"",
@@ -4219,7 +4529,7 @@ fn a_hostile_interpreter_is_refused_rather_than_entered() {
         ];
         for (what, bytes) in broken {
             let m = UserMemory::new(48);
-            let err = load(&m, &bytes, arch.machine, PIE_BASE)
+            let err = load(&m, &bytes, &arch.elf, PIE_BASE)
                 .expect_err(&format!("{}: {what} should have been refused", arch.name));
             assert!(err.starts_with("ELF:"), "{what}: {err}");
         }
@@ -4237,8 +4547,14 @@ fn the_initial_stack_is_the_layout_every_start_walks() {
     mem.map_at(top - 0x10000, 0x10000, Prot::RW, "[stack]")
         .unwrap();
     let random: Vec<u8> = (0..16).collect();
+    let elf = Elf {
+        class: Class::Elf64,
+        data: Endian::Little,
+        machine: 0,
+    };
     let (sp, pairs) = build_stack(
         &mem,
+        &elf,
         top,
         &["prog", "one"],
         &["PATH=/", "HOME=/root"],
@@ -4285,6 +4601,150 @@ fn the_initial_stack_is_the_layout_every_start_walks() {
         pairs,
         vec![(auxv::PAGESZ, PAGE_SIZE), (auxv::RANDOM, word(10))]
     );
+}
+
+#[test]
+fn the_initial_stack_is_built_in_the_guests_word_size_and_byte_order() {
+    // No core in this build is 32-bit or big-endian yet, and the stack is the
+    // one structure the loader writes that a guest reads with ordinary loads,
+    // so it is checked here against the format alone: a 32-bit big-endian
+    // process — m68k, a big-endian MIPS — gets four-byte slots, most
+    // significant byte first.
+    let mem = UserMemory::new(32);
+    let top = 0x8000_0000u64;
+    mem.map_at(top - 0x10000, 0x10000, Prot::RW, "[stack]")
+        .unwrap();
+    let elf = Elf {
+        class: Class::Elf32,
+        data: Endian::Big,
+        machine: 0,
+    };
+    let (sp, pairs) = build_stack(
+        &mem,
+        &elf,
+        top,
+        &["prog"],
+        &["A=b"],
+        &[(auxv::PAGESZ, Aux::Num(PAGE_SIZE))],
+    )
+    .unwrap();
+    assert_eq!(sp % 16, 0);
+    let word = |i: u64| {
+        let mut b = [0u8; 4];
+        mem.read_bytes(sp + i * 4, &mut b).unwrap();
+        u64::from(u32::from_be_bytes(b))
+    };
+    assert_eq!(word(0), 1, "argc");
+    let mut argv0 = [0u8; 5];
+    mem.read_bytes(word(1), &mut argv0).unwrap();
+    assert_eq!(&argv0, b"prog\0");
+    assert_eq!(word(2), 0, "argv is NULL terminated");
+    assert_ne!(word(3), 0, "envp[0]");
+    assert_eq!(word(4), 0, "envp is NULL terminated");
+    assert_eq!((word(5), word(6)), (auxv::PAGESZ, PAGE_SIZE));
+    assert_eq!((word(7), word(8)), (auxv::NULL, 0));
+    assert_eq!(pairs, vec![(auxv::PAGESZ, PAGE_SIZE)]);
+}
+
+#[test]
+fn an_image_of_either_class_and_either_byte_order_loads() {
+    // The loader reads whatever class and byte order the architecture
+    // declares, and refuses the others. Every core in this table today is
+    // ELF64 little-endian, so the other three combinations are checked
+    // against the format alone — the same synthetic file, written by the same
+    // builder, loaded by the same loader — which is what an architecture
+    // that needs one of them will be standing on.
+    for class in [Class::Elf32, Class::Elf64] {
+        for data in [Endian::Little, Endian::Big] {
+            let elf = Elf {
+                class,
+                data,
+                machine: 0x1234,
+            };
+            let text = elf.headers(2);
+            let file = elf_file(
+                &elf,
+                BASE + text,
+                ET_EXEC,
+                &[
+                    Seg {
+                        vaddr: BASE,
+                        flags: PF_R | PF_X,
+                        data: vec![0xc3; 16],
+                        memsz: 0,
+                    },
+                    Seg {
+                        vaddr: 0x2_0000,
+                        flags: PF_R | PF_W,
+                        data: vec![0x5a; 8],
+                        memsz: 0x1800,
+                    },
+                ],
+                None,
+            );
+            let what = format!("{class:?} {data:?}");
+            let mem = UserMemory::new(48);
+            let image = load(&mem, &file, &elf, PIE_BASE).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(image.entry, BASE + text, "{what}");
+            assert_eq!(image.phdr, BASE + elf.ehdr_size(), "{what}");
+            assert_eq!(image.phent, elf.phdr_size(), "{what}");
+            assert_eq!(image.phnum, 2, "{what}");
+            assert_eq!(image.brk, 0x2_2000, "{what}");
+            let maps = mem.mappings();
+            assert_eq!(maps.len(), 2, "{what}: {maps:?}");
+            assert_eq!((maps[0].base, maps[0].prot), (BASE, Prot::RX), "{what}");
+            assert_eq!((maps[1].base, maps[1].prot), (0x2_0000, Prot::RW), "{what}");
+            let mut buf = [0u8; 8];
+            mem.read_bytes(0x2_0000, &mut buf).unwrap();
+            assert_eq!(buf, [0x5a; 8], "{what}");
+            mem.read_bytes(0x2_0008, &mut buf).unwrap();
+            assert_eq!(buf, [0; 8], "{what}: bss");
+
+            // Every other class and byte order is somebody else's file.
+            for (oc, od) in [
+                (Class::Elf32, Endian::Little),
+                (Class::Elf32, Endian::Big),
+                (Class::Elf64, Endian::Little),
+                (Class::Elf64, Endian::Big),
+            ] {
+                if (oc, od) == (class, data) {
+                    continue;
+                }
+                let other = Elf {
+                    class: oc,
+                    data: od,
+                    ..elf
+                };
+                let err = load(&UserMemory::new(48), &file, &other, PIE_BASE)
+                    .expect_err(&format!("{what} read as {oc:?} {od:?}"));
+                assert!(err.starts_with("ELF:"), "{err}");
+            }
+        }
+    }
+
+    // And an ELF32 segment that runs past 4 GiB wraps on the machine it was
+    // built for, so it is refused even though a 64-bit sum would not wrap.
+    let elf = Elf {
+        class: Class::Elf32,
+        data: Endian::Little,
+        machine: 0x1234,
+    };
+    let mut file = elf_file(
+        &elf,
+        BASE + elf.headers(1),
+        ET_EXEC,
+        &[Seg {
+            vaddr: BASE,
+            flags: PF_R | PF_X,
+            data: vec![0; 4],
+            memsz: 0,
+        }],
+        None,
+    );
+    let memsz = elf.ehdr_size() + elf.phdr_fields().memsz;
+    elf.put(&mut file, memsz, 4, 0xffff_0000);
+    let err = load(&UserMemory::new(48), &file, &elf, PIE_BASE).expect_err("a wrapping segment");
+    assert!(err.contains("wraps"), "{err}");
 }
 
 // ---------------------------------------------------------------------------
@@ -4863,7 +5323,7 @@ fn a_timed_futex_wait_reports_a_timeout_by_jumping_virtual_time() {
 /// AArch64 part without `FEAT_LSE`. Neither compiler and neither instruction
 /// set was ever the point: it was that **the exclusive monitor was per core**,
 /// and level-3 threads are one core each over one map.
-fn reservation_race(arch: &'static Arch) -> (u64, u64, u64) {
+fn reservation_race(arch: &'static Arch, res: Reservation) -> (u64, u64, u64) {
     let asm = arch.asm;
     /// Where the contended word and the two status words live.
     const DATA: u64 = 0x2_0000;
@@ -4877,36 +5337,34 @@ fn reservation_race(arch: &'static Arch) -> (u64, u64, u64) {
     let mut a = Vec::new();
     a.extend((asm.li)(Asm::TMP, DATA));
     a.extend((asm.li)(2, A_WROTE));
-    a.push((asm.lr)(0, Asm::TMP));
-    a.extend(::core::iter::repeat_n(asm.nop, PAD));
-    a.push((asm.sc)(1, 2, Asm::TMP));
+    a.extend((res.lr)(0, Asm::TMP));
+    a.extend(asm.nop.repeat(PAD));
+    a.extend((res.sc)(1, 2, Asm::TMP));
     a.extend((asm.li)(3, DATA + 8));
-    a.push((asm.st)(1, 3));
+    a.extend((asm.st)(1, 3));
     a.extend((asm.li)(0, 0));
-    a.extend((asm.li)(Asm::NR, nr::EXIT_GROUP));
-    a.push(asm.syscall);
+    a.extend(arch.sys(nr::EXIT_GROUP));
 
     // The thread that runs while it is preempted, and does its own complete
     // reserve-and-store on the same word.
     let mut b = Vec::new();
     b.extend((asm.li)(Asm::TMP, DATA));
     b.extend((asm.li)(2, B_WROTE));
-    b.push((asm.lr)(0, Asm::TMP));
-    b.push((asm.sc)(1, 2, Asm::TMP));
+    b.extend((res.lr)(0, Asm::TMP));
+    b.extend((res.sc)(1, 2, Asm::TMP));
     b.extend((asm.li)(3, DATA + 16));
-    b.push((asm.st)(1, 3));
+    b.extend((asm.st)(1, 3));
     b.extend((asm.li)(0, 0));
-    b.extend((asm.li)(Asm::NR, nr::EXIT_GROUP));
-    b.push(asm.syscall);
+    b.extend(arch.sys(nr::EXIT_GROUP));
 
-    let header = 64 + 56 * 2;
+    let header = arch.elf.headers(2);
     let entry_a = BASE + header;
-    let entry_b = entry_a + a.len() as u64 * 4;
-    let mut text = words(&a);
-    text.extend_from_slice(&words(&b));
-    let file = elf64(
+    let entry_b = entry_a + a.len() as u64;
+    let mut text = a;
+    text.extend_from_slice(&b);
+    let file = elf_file(
+        &arch.elf,
         entry_a,
-        arch.machine,
         ET_EXEC,
         &[
             Seg {
@@ -4928,7 +5386,7 @@ fn reservation_race(arch: &'static Arch) -> (u64, u64, u64) {
     let mem = Arc::new(UserMemory::new(48));
     mem.set_placement(PAGE_SIZE, STACK_TOP - STACK_SIZE)
         .unwrap();
-    load(&mem, &file, arch.machine, PIE_BASE).unwrap();
+    load(&mem, &file, &arch.elf, PIE_BASE).unwrap();
     mem.map_at(STACK_TOP - STACK_SIZE, STACK_SIZE, Prot::RW, "[stack]")
         .unwrap();
 
@@ -4995,8 +5453,21 @@ fn a_siblings_store_breaks_this_cores_reservation() {
     // So the assertions are inverted, on both architectures: the first
     // thread's store-conditional must now *fail*, and the word must still hold
     // what the second thread put there.
+    //
+    // An architecture with no reservation pair is skipped, by name: x86 has
+    // `LOCK CMPXCHG`, which compares a value rather than watching an address,
+    // so there is no instruction sequence there that this question is about.
     for arch in ARCHES {
-        let (word, a_status, b_status) = reservation_race(arch);
+        let Some(res) = arch.asm.reservation else {
+            #[cfg(feature = "std")]
+            std::eprintln!(
+                "usermode: {} has no load-reserved/store-conditional pair; \
+                 the reservation race does not apply",
+                arch.name
+            );
+            continue;
+        };
+        let (word, a_status, b_status) = reservation_race(arch, res);
         assert_eq!(
             b_status, 0,
             "{}: the second thread's own pair should store",
@@ -5030,33 +5501,30 @@ fn at_random_and_getrandom_both_go_through_the_journal() {
     for arch in ARCHES {
         let asm = arch.asm;
         let buf = 0x2_0000u64;
-        let text = 64 + 56 * 2;
+        let text = arch.elf.headers(2);
         let code = {
             let mut c = Vec::new();
             c.extend((asm.li)(0, buf));
             c.extend((asm.li)(1, 8));
             c.extend((asm.li)(2, 0));
-            c.extend((asm.li)(Asm::NR, nr::GETRANDOM));
-            c.push(asm.syscall);
+            c.extend(arch.sys(nr::GETRANDOM));
             c.extend((asm.li)(0, 1));
             c.extend((asm.li)(1, buf));
             c.extend((asm.li)(2, 8));
-            c.extend((asm.li)(Asm::NR, nr::WRITE));
-            c.push(asm.syscall);
+            c.extend(arch.sys(nr::WRITE));
             c.extend((asm.li)(0, 0));
-            c.extend((asm.li)(Asm::NR, nr::EXIT_GROUP));
-            c.push(asm.syscall);
+            c.extend(arch.sys(nr::EXIT_GROUP));
             c
         };
-        let file = elf64(
+        let file = elf_file(
+            &arch.elf,
             BASE + text,
-            arch.machine,
             ET_EXEC,
             &[
                 Seg {
                     vaddr: BASE,
                     flags: PF_R | PF_X,
-                    data: words(&code),
+                    data: code,
                     memsz: 0,
                 },
                 Seg {
@@ -5585,7 +6053,12 @@ fn a_real_dynamically_linked_binary_finds_its_libraries_and_runs() {
             // Not zero, which is the one-line statement that an interpreter
             // ran at all: a static binary is told zero there.
             assert_eq!(aux(auxv::BASE), Some(INTERP_BASE), "{}", arch.name);
-            assert_eq!(aux(auxv::PHDR), Some(PIE_BASE + 64), "{}", arch.name);
+            assert_eq!(
+                aux(auxv::PHDR),
+                Some(PIE_BASE + arch.elf.ehdr_size()),
+                "{}",
+                arch.name
+            );
         },
     );
 }
