@@ -10,6 +10,17 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.2.0](https://github.com/rsemu/rsemu-usermode/compare/v0.1.0...v0.2.0) - 2026-12-11
+
+### Other
+
+- start the 0.2 series with rsemu-core 0.2
+- ask for every rsemu crate at 0.2
+- enable cpu-arm's A-profile core for the tests
+- *(usermode)* run the level-3 proof on x86-64
+- *(usermode)* translate each architecture's syscall ABI at the edge
+- *(usermode)* assemble synthetic guests as bytes and load either ELF class
+- *(usermode)* a hand-assembled 32-bit ARM guest writes and exits
 ## [0.1.0](https://github.com/rsemu/rsemu-usermode/releases/tag/v0.1.0) - 2026-12-09
 
 ### Added
