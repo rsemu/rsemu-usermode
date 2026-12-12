@@ -10,6 +10,12 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.2.1](https://github.com/rsemu/rsemu-usermode/compare/v0.2.0...v0.2.1) - 2026-12-12
+
+### Other
+
+- carry the level-3 guest sources that src/proof.rs runs
+- point the usage snippet at the 0.2 series
 ## [0.2.0](https://github.com/rsemu/rsemu-usermode/compare/v0.1.0...v0.2.0) - 2026-12-11
 
 ### Other
