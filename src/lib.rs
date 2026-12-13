@@ -1,4 +1,7 @@
 //! Level-3 execution: running a program with no guest kernel under it.
+
+// Keep the summary when this component is disabled. The links below need its API.
+#![cfg(feature = "usermode")]
 //!
 //! `ROADMAP.md` §2 describes three depths a guest can be fed to rsemu at.
 //! Level 1 emulates a machine, level 2 skips its firmware, and **level 3 has no
@@ -196,7 +199,6 @@
 //! # }
 //! ```
 
-#![cfg(feature = "usermode")]
 #![cfg_attr(not(feature = "std"), no_std)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 

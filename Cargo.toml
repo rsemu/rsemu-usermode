@@ -35,7 +35,7 @@ exclude = [
 ]
 
 [dependencies]
-rsemu-core = { version = "0.2", default-features = false }
+rsemu-core = { version = "0.2", default-features = false, optional = true }
 
 [dev-dependencies]
 rsemu-cpu-riscv = { version = "0.2", features = ["cpu-riscv"] }
@@ -67,7 +67,7 @@ cpu-x86 = []
 
 # Pulls in `std`. Without it the crate is `no_std + alloc`, which CI builds on
 # every commit — the emulation core must never depend on `std` (ROADMAP.md §0).
-std = ["rsemu-core/std"]
+std = ["rsemu-core?/std"]
 
 # Level-3 execution (src/usermode): running a program with no guest kernel
 # under it, `qemu-user`/gVisor-shaped (ROADMAP.md §2, phase 5b). The four
@@ -93,7 +93,7 @@ std = ["rsemu-core/std"]
 # of `cpu-riscv`, `cpu-arm-a64` and `cpu-x86` this build has, any or all.
 # Nothing it contains is compiled into a shipped build.
 # `docs/system/usermode-abi.md`.
-usermode = []
+usermode = ["dep:rsemu-core"]
 
 [lints.rust]
 # Scoped `#[allow(unsafe_code)]` only in the subsystems rsemu's CLAUDE.md lists.
