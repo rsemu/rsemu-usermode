@@ -121,8 +121,8 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::core::clock::GlobalTime;
-use crate::core::exec::{Access, ExitReason, ExitingCore};
+use rsemu_core::clock::GlobalTime;
+use rsemu_core::exec::{Access, ExitReason, ExitingCore};
 
 use super::{
     Answer, GuestClock, Journal, JournalMode, PAGE_SIZE, Prot, Tag, ThreadId, ThreadSet,
@@ -1338,10 +1338,10 @@ mod riscv {
     use alloc::sync::Arc;
     use alloc::vec::Vec;
 
-    use crate::core::exec::{ExitMask, ExitingCore};
-    use crate::core::space::AddressSpace;
-    use crate::cpu::riscv::csr::{Priv, status};
-    use crate::cpu::riscv::{Config, Hart};
+    use rsemu_core::exec::{ExitMask, ExitingCore};
+    use rsemu_core::space::AddressSpace;
+    use rsemu_cpu_riscv::csr::{Priv, status};
+    use rsemu_cpu_riscv::{Config, Hart};
 
     use super::{Abi, Arch, Asm, Class, Elf, Endian, Reservation, Thread, UserMemory, le32};
 
@@ -1578,10 +1578,10 @@ mod a64 {
     use alloc::sync::Arc;
     use alloc::vec::Vec;
 
-    use crate::core::exec::{ExitMask, ExitingCore};
-    use crate::core::space::AddressSpace;
-    use crate::cpu::arm::a64::sysreg::El;
-    use crate::cpu::arm::a64::{Config, Cpu};
+    use rsemu_core::exec::{ExitMask, ExitingCore};
+    use rsemu_core::space::AddressSpace;
+    use rsemu_cpu_arm::a64::sysreg::El;
+    use rsemu_cpu_arm::a64::{Config, Cpu};
 
     use super::{Abi, Arch, Asm, Class, Elf, Endian, Reservation, Thread, UserMemory, le32};
 
@@ -1881,12 +1881,12 @@ mod x86_64 {
     use alloc::vec;
     use alloc::vec::Vec;
 
-    use crate::core::exec::{ExitMask, ExitingCore};
-    use crate::core::space::AddressSpace;
-    use crate::cpu::x86::isa::seg;
-    use crate::cpu::x86::paging::pte;
-    use crate::cpu::x86::prot::{SegReg, ar, cr0, cr4, efer};
-    use crate::cpu::x86::{Config, Features, Reg, X86, flags};
+    use rsemu_core::exec::{ExitMask, ExitingCore};
+    use rsemu_core::space::AddressSpace;
+    use rsemu_cpu_x86::isa::seg;
+    use rsemu_cpu_x86::paging::pte;
+    use rsemu_cpu_x86::prot::{SegReg, ar, cr0, cr4, efer};
+    use rsemu_cpu_x86::{Config, Features, Reg, X86, flags};
 
     use super::{
         Abi, Arch, Asm, Class, EM_X86_64, Elf, Endian, PAGE_SIZE, Prot, Thread, UserMemory, nr,
@@ -4774,12 +4774,12 @@ fn two_segments_sharing_a_page_get_the_union_of_their_permissions() {
 /// [`ExitReason::FAULT`] and reports it — which is what a `SIGSEGV` *is* one
 /// layer up.
 ///
-/// [`MemAttrs::purpose`]: crate::core::space::MemAttrs::purpose
-/// [`AccessPurpose`]: crate::core::space::AccessPurpose
-/// [`AccessPurpose::FETCH`]: crate::core::space::AccessPurpose::FETCH
-/// [`Perms::EXEC`]: crate::core::space::Perms::EXEC
-/// [`Perms::READ`]: crate::core::space::Perms::READ
-/// [`ExitReason::FAULT`]: crate::core::exec::ExitReason::FAULT
+/// [`MemAttrs::purpose`]: rsemu_core::space::MemAttrs::purpose
+/// [`AccessPurpose`]: rsemu_core::space::AccessPurpose
+/// [`AccessPurpose::FETCH`]: rsemu_core::space::AccessPurpose::FETCH
+/// [`Perms::EXEC`]: rsemu_core::space::Perms::EXEC
+/// [`Perms::READ`]: rsemu_core::space::Perms::READ
+/// [`ExitReason::FAULT`]: rsemu_core::exec::ExitReason::FAULT
 #[test]
 fn a_fetch_from_a_mapping_that_forbids_execution_is_refused() {
     for arch in ARCHES {
@@ -6865,7 +6865,7 @@ fn a_whole_glibc_links_relocates_and_runs_to_completion() {
 /// registers a robust-list head and an `rseq` area per thread, sets the
 /// guard page with an `mprotect` of its own, and unregisters both on the way
 /// out. None of that is reachable from the static musl guest, and all of it
-/// lands on [`ThreadSet`](crate::usermode::ThreadSet).
+/// lands on [`ThreadSet`](crate::ThreadSet).
 ///
 /// It agrees with the musl guest on the answer, which is the assertion that
 /// matters: forty thousand increments contended between four threads, joined,

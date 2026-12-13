@@ -10,9 +10,9 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::core::clock::GlobalTime;
-use crate::core::error::{BusError, Error};
-use crate::core::value::Width;
+use rsemu_core::clock::GlobalTime;
+use rsemu_core::error::{BusError, Error};
+use rsemu_core::value::Width;
 
 use super::{Answer, GuestClock, Journal, JournalMode, Prot, Tag, ThreadSet, UserMemory};
 
@@ -59,8 +59,8 @@ fn a_mapping_is_reachable_through_the_address_space() {
         .space()
         .read(
             0x1000,
-            crate::core::Width::U32,
-            crate::core::space::MemAttrs::DEFAULT,
+            rsemu_core::Width::U32,
+            rsemu_core::space::MemAttrs::DEFAULT,
         )
         .unwrap();
     assert_eq!(value, 0xddcc_bbaa);
@@ -170,12 +170,12 @@ fn a_prot_none_range_exists_and_permits_nothing() {
     // decodes, and only one of them means "you never asked for this".
     assert_eq!(
         mem.space()
-            .read(0x1000, Width::U8, crate::core::space::MemAttrs::DEFAULT),
+            .read(0x1000, Width::U8, rsemu_core::space::MemAttrs::DEFAULT),
         Err(BusError::Protected)
     );
     assert_eq!(
         mem.space()
-            .read(0x9000, Width::U8, crate::core::space::MemAttrs::DEFAULT),
+            .read(0x9000, Width::U8, rsemu_core::space::MemAttrs::DEFAULT),
         Err(BusError::Unassigned)
     );
 }
@@ -189,7 +189,7 @@ fn the_guest_cannot_write_a_read_only_range() {
     mem.map_at(0x1000, 0x1000, Prot::RX, "text").unwrap();
     mem.init_bytes(0x1000, b"code").unwrap();
 
-    let attrs = crate::core::space::MemAttrs::DEFAULT;
+    let attrs = rsemu_core::space::MemAttrs::DEFAULT;
     assert_eq!(
         mem.space().read(0x1000, Width::U8, attrs),
         Ok(u64::from(b'c'))
@@ -230,7 +230,7 @@ fn a_fork_shares_its_pages_until_one_side_writes() {
 
     // A guest store on the child's side faults rather than corrupting the
     // parent, and the consumer's fault handler resolves it.
-    let attrs = crate::core::space::MemAttrs::DEFAULT;
+    let attrs = rsemu_core::space::MemAttrs::DEFAULT;
     assert_eq!(
         child.space().write(0x1000, Width::U8, b'c'.into(), attrs),
         Err(BusError::Protected)
@@ -310,7 +310,7 @@ fn sharing_does_not_survive_a_snapshot() {
     let mut bytes: Vec<u8> = Vec::new();
     mem.save(&mut bytes).unwrap();
     let restored = UserMemory::new(48);
-    let mut source = crate::core::state::SliceSource::new(&bytes);
+    let mut source = rsemu_core::state::SliceSource::new(&bytes);
     restored.load(&mut source).unwrap();
 
     assert!(!restored.is_shared(0x1000));
@@ -435,7 +435,7 @@ fn a_map_round_trips_through_a_snapshot() {
     mem.save(&mut bytes).unwrap();
 
     let restored = UserMemory::new(48);
-    let mut source = crate::core::state::SliceSource::new(&bytes);
+    let mut source = rsemu_core::state::SliceSource::new(&bytes);
     restored.load(&mut source).unwrap();
 
     assert_eq!(restored.mappings(), mem.mappings());
@@ -454,7 +454,7 @@ fn a_snapshot_of_a_different_width_is_refused() {
     let mut bytes: Vec<u8> = Vec::new();
     mem.save(&mut bytes).unwrap();
     let other = UserMemory::new(32);
-    let mut source = crate::core::state::SliceSource::new(&bytes);
+    let mut source = rsemu_core::state::SliceSource::new(&bytes);
     assert!(other.load(&mut source).is_err());
 }
 
@@ -503,7 +503,7 @@ fn the_clock_round_trips_through_a_snapshot() {
     clock.save(&mut bytes).unwrap();
 
     let restored = GuestClock::new();
-    let mut source = crate::core::state::SliceSource::new(&bytes);
+    let mut source = rsemu_core::state::SliceSource::new(&bytes);
     restored.load(&mut source).unwrap();
     assert_eq!(restored.ticks(), clock.ticks());
     assert_eq!(restored.nanos(), clock.nanos());
@@ -596,7 +596,7 @@ fn a_journal_round_trips_through_a_snapshot() {
     journal.save(&mut bytes).unwrap();
 
     let restored = Journal::new();
-    let mut source = crate::core::state::SliceSource::new(&bytes);
+    let mut source = rsemu_core::state::SliceSource::new(&bytes);
     restored.load(&mut source).unwrap();
     assert_eq!(restored.len(), 2);
 
@@ -705,7 +705,7 @@ fn a_journal_snapshot_carries_the_cursor_and_a_recording_does_not() {
     let mut snapshot: Vec<u8> = Vec::new();
     journal.save(&mut snapshot).unwrap();
     let resumed = Journal::new();
-    let mut source = crate::core::state::SliceSource::new(&snapshot);
+    let mut source = rsemu_core::state::SliceSource::new(&snapshot);
     resumed.load(&mut source).unwrap();
     assert_eq!(
         resumed.remaining(),
@@ -718,7 +718,7 @@ fn a_journal_snapshot_carries_the_cursor_and_a_recording_does_not() {
     let mut forged = snapshot.clone();
     forged[0] = 9;
     let broken = Journal::new();
-    let mut source = crate::core::state::SliceSource::new(&forged);
+    let mut source = rsemu_core::state::SliceSource::new(&forged);
     assert!(broken.load(&mut source).is_err());
 }
 
@@ -730,36 +730,36 @@ fn a_journal_snapshot_carries_the_cursor_and_a_recording_does_not() {
 /// the scheduler does with time, without needing an architecture.
 #[derive(Debug, Default)]
 struct Spinner {
-    ticks: crate::core::sync::AtomicU64,
-    mask: crate::core::sync::AtomicU32,
-    pc: crate::core::sync::AtomicU64,
-    sp: crate::core::sync::AtomicU64,
+    ticks: rsemu_core::sync::AtomicU64,
+    mask: rsemu_core::sync::AtomicU32,
+    pc: rsemu_core::sync::AtomicU64,
+    sp: rsemu_core::sync::AtomicU64,
 }
 
-impl crate::core::exec::ExitingCore for Spinner {
-    fn exit_mask(&self) -> crate::core::exec::ExitMask {
-        crate::core::exec::ExitMask::from_bits(self.mask.load(crate::core::sync::Ordering::Relaxed))
+impl rsemu_core::exec::ExitingCore for Spinner {
+    fn exit_mask(&self) -> rsemu_core::exec::ExitMask {
+        rsemu_core::exec::ExitMask::from_bits(self.mask.load(rsemu_core::sync::Ordering::Relaxed))
     }
-    fn set_exit_mask(&self, mask: crate::core::exec::ExitMask) {
+    fn set_exit_mask(&self, mask: rsemu_core::exec::ExitMask) {
         self.mask
-            .store(mask.bits(), crate::core::sync::Ordering::Relaxed);
+            .store(mask.bits(), rsemu_core::sync::Ordering::Relaxed);
     }
-    fn run_to_exit(&self, budget: crate::core::sched::Budget) -> crate::core::exec::Run {
+    fn run_to_exit(&self, budget: rsemu_core::sched::Budget) -> rsemu_core::exec::Run {
         self.ticks
-            .fetch_add(budget.ticks, crate::core::sync::Ordering::Relaxed);
-        crate::core::exec::Run::completed(crate::core::sched::Consumed::new(budget.ticks))
+            .fetch_add(budget.ticks, rsemu_core::sync::Ordering::Relaxed);
+        rsemu_core::exec::Run::completed(rsemu_core::sched::Consumed::new(budget.ticks))
     }
     fn pc(&self) -> u64 {
-        self.pc.load(crate::core::sync::Ordering::Relaxed)
+        self.pc.load(rsemu_core::sync::Ordering::Relaxed)
     }
     fn set_pc(&self, pc: u64) {
-        self.pc.store(pc, crate::core::sync::Ordering::Relaxed);
+        self.pc.store(pc, rsemu_core::sync::Ordering::Relaxed);
     }
     fn sp(&self) -> u64 {
-        self.sp.load(crate::core::sync::Ordering::Relaxed)
+        self.sp.load(rsemu_core::sync::Ordering::Relaxed)
     }
     fn set_sp(&self, sp: u64) {
-        self.sp.store(sp, crate::core::sync::Ordering::Relaxed);
+        self.sp.store(sp, rsemu_core::sync::Ordering::Relaxed);
     }
 }
 
@@ -854,13 +854,13 @@ fn a_schedule_with_a_zero_quantum_is_refused() {
     threads.insert(Arc::new(Spinner::default()));
     let mut bytes: Vec<u8> = Vec::new();
     threads.save(&mut bytes).unwrap();
-    let mut good = crate::core::state::SliceSource::new(&bytes);
+    let mut good = rsemu_core::state::SliceSource::new(&bytes);
     threads.load(&mut good).expect("its own snapshot loads");
 
     // next_id: u32, cursor: u32, then the quantum.
     assert_eq!(bytes[8..16], threads.quantum().to_le_bytes());
     bytes[8..16].fill(0);
-    let mut forged = crate::core::state::SliceSource::new(&bytes);
+    let mut forged = rsemu_core::state::SliceSource::new(&bytes);
     assert!(threads.load(&mut forged).is_err());
     assert_eq!(
         threads.quantum(),
@@ -888,7 +888,7 @@ fn a_schedule_round_trips_through_a_snapshot() {
     let ra = restored.insert(Arc::new(Spinner::default()));
     let rb = restored.insert(Arc::new(Spinner::default()));
     assert_eq!((ra, rb), (a, b));
-    let mut source = crate::core::state::SliceSource::new(&bytes);
+    let mut source = rsemu_core::state::SliceSource::new(&bytes);
     restored.load(&mut source).unwrap();
 
     assert_eq!(restored.state(a), threads.state(a));
@@ -912,7 +912,7 @@ fn a_schedule_naming_a_thread_that_is_not_there_is_refused() {
     threads.save(&mut bytes).unwrap();
 
     let empty = ThreadSet::new(Arc::new(GuestClock::new()));
-    let mut source = crate::core::state::SliceSource::new(&bytes);
+    let mut source = rsemu_core::state::SliceSource::new(&bytes);
     assert!(empty.load(&mut source).is_err());
 }
 
@@ -943,8 +943,8 @@ fn state_hash(bytes: &[u8]) -> u64 {
 mod riscv_guest {
     use super::*;
 
-    use crate::core::exec::{ExitMask, ExitReason, ExitingCore};
-    use crate::cpu::riscv::{Config, Hart, csr::Priv};
+    use rsemu_core::exec::{ExitMask, ExitReason, ExitingCore};
+    use rsemu_cpu_riscv::{Config, Hart, csr::Priv};
 
     /// `addi rd, rs1, imm` — and, with `rs1 = x0`, the `li rd, imm` a
     /// hand-assembled program is mostly made of.
@@ -1051,7 +1051,7 @@ mod riscv_guest {
 
         let clock = Arc::new(GuestClock::new());
         let threads = ThreadSet::new(Arc::clone(&clock));
-        let id = threads.insert(Arc::clone(&hart) as Arc<dyn crate::core::exec::ExitingCore>);
+        let id = threads.insert(Arc::clone(&hart) as Arc<dyn rsemu_core::exec::ExitingCore>);
 
         // Everything below this line is the *consumer's* half: it knows what
         // register carries a syscall number and what number 64 means, and
@@ -1121,7 +1121,7 @@ mod riscv_guest {
         let (_mem, hart) = boot(b"x");
         hart.set_exit_mask(ExitMask::USER);
         let first = hart.run_to_exit_ticks(1_000).exit.unwrap();
-        crate::core::exec::ExitingCore::set_pc(&*hart, first.pc);
+        rsemu_core::exec::ExitingCore::set_pc(&*hart, first.pc);
         let second = hart.run_to_exit_ticks(1_000).exit.unwrap();
         assert_eq!(first.pc, second.pc);
         assert_eq!(first.reason, second.reason);
@@ -1145,7 +1145,7 @@ mod riscv_guest {
         }
         assert_eq!(
             hart.csrs().mcause,
-            crate::cpu::riscv::csr::cause::ECALL_U,
+            rsemu_cpu_riscv::csr::cause::ECALL_U,
             "the trap went where the architecture says it goes"
         );
     }
@@ -1158,7 +1158,7 @@ mod riscv_guest {
         hart.set_pc(0x7000_0000);
         let exit = hart.run_to_exit_ticks(100).exit.expect("a fetch faults");
         assert_eq!(exit.reason, ExitReason::FAULT);
-        assert_eq!(exit.access, crate::core::exec::Access::Execute);
+        assert_eq!(exit.access, rsemu_core::exec::Access::Execute);
         assert_eq!(exit.pc, 0x7000_0000);
         assert_eq!(
             hart.pc(),
@@ -1178,7 +1178,7 @@ mod riscv_guest {
         hart.set_pc(TEXT);
         let exit = hart.run_to_exit_ticks(100).exit.expect("the store faults");
         assert_eq!(exit.reason, ExitReason::FAULT);
-        assert_eq!(exit.access, crate::core::exec::Access::Write);
+        assert_eq!(exit.access, rsemu_core::exec::Access::Write);
         assert_eq!(exit.address, 0);
     }
 
@@ -1192,8 +1192,8 @@ mod riscv_guest {
     /// half-executed anything.
     #[test]
     fn a_snapshot_taken_between_two_syscalls_restores_and_continues() {
-        use crate::core::device::Device;
-        use crate::core::state::{MachineShape, Migrations, StateReader, StateWriter};
+        use rsemu_core::device::Device;
+        use rsemu_core::state::{MachineShape, Migrations, StateReader, StateWriter};
 
         let mut shape = MachineShape::new();
         shape.add_device("/cpu0", "cpu.riscv").unwrap();
@@ -1285,7 +1285,7 @@ mod riscv_guest {
             hart.set_exit_mask(ExitMask::USER);
             let clock = Arc::new(GuestClock::new());
             let threads = ThreadSet::new(Arc::clone(&clock));
-            threads.insert(Arc::clone(&hart) as Arc<dyn crate::core::exec::ExitingCore>);
+            threads.insert(Arc::clone(&hart) as Arc<dyn rsemu_core::exec::ExitingCore>);
             let mut log: Vec<(u64, u64, u64)> = Vec::new();
             loop {
                 let stop = threads.run_next().expect("runnable");
@@ -1330,8 +1330,8 @@ mod riscv_guest {
 mod arm32_guest {
     use super::*;
 
-    use crate::core::exec::{Access, ExitMask, ExitReason, ExitingCore};
-    use crate::cpu::arm::aprofile::{Arm, Config, psr};
+    use rsemu_core::exec::{Access, ExitMask, ExitReason, ExitingCore};
+    use rsemu_cpu_arm::aprofile::{Arm, Config, psr};
 
     // The encodings, condition `AL`, from DDI 0406C chapter A8.
 

@@ -79,12 +79,12 @@ use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::core::clock::GlobalTime;
-use crate::core::error::{Error, Result};
-use crate::core::exec::{Exit, ExitingCore};
-use crate::core::sched::Budget;
-use crate::core::state::{Sink, Source};
-use crate::core::sync::{self, LockRank};
+use rsemu_core::clock::GlobalTime;
+use rsemu_core::error::{Error, Result};
+use rsemu_core::exec::{Exit, ExitingCore};
+use rsemu_core::sched::Budget;
+use rsemu_core::state::{Sink, Source};
+use rsemu_core::sync::{self, LockRank};
 
 use super::clock::GuestClock;
 
@@ -404,7 +404,7 @@ impl ThreadSet {
     /// turn is next.
     ///
     /// The **cores are not written**, because a core is a
-    /// [`Device`](crate::core::Device) with a `save` of its own and the
+    /// [`Device`](rsemu_core::Device) with a `save` of its own and the
     /// consumer owns where that goes. What is here is the part only this type
     /// knows: the run states, the deadlines and the round-robin cursor —
     /// exactly the "scheduler is architectural state" rule of §4.5, applied to

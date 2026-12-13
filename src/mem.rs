@@ -73,7 +73,7 @@
 //! [`UserMemory::space`] once and issues every access — load, store and fetch —
 //! straight at the [`AddressSpace`], so what makes the distinction is what the
 //! core puts in the [`MemAttrs`] it carries:
-//! [`AccessPurpose::FETCH`](crate::core::space::AccessPurpose::FETCH) on a
+//! [`AccessPurpose::FETCH`](rsemu_core::space::AccessPurpose::FETCH) on a
 //! read, and `FlatLeaf::read` asks the mapping for `EXEC` rather than `READ`.
 //! Every core the proof consumer runs sets it — RISC-V, AArch64 and x86-64.
 //!
@@ -96,12 +96,12 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::core::error::{BusError, Error, Result};
-use crate::core::space::{
+use rsemu_core::error::{BusError, Error, Result};
+use rsemu_core::space::{
     AddressSpace, Mapping as SpaceMapping, MappingId, MemAttrs, Perms, RamStore, Region,
 };
-use crate::core::state::{Sink, Source};
-use crate::core::sync::{self, LockRank};
+use rsemu_core::state::{Sink, Source};
+use rsemu_core::sync::{self, LockRank};
 
 /// The granularity every range in this module is aligned and sized to.
 ///
@@ -113,7 +113,7 @@ pub const PAGE_SIZE: u64 = 4096;
 
 /// What a range of the map may be used for.
 ///
-/// This **is** [`core::space::Perms`](crate::core::space::Perms), not a level-3
+/// This **is** [`core::space::Perms`](rsemu_core::space::Perms), not a level-3
 /// copy of it. `mprotect(2)`'s permission bits and an address decoder's are the
 /// same question — under what terms does this answer — and answering it twice
 /// is how the enforcement and the bookkeeping drift apart. Level 3 keeps the
@@ -258,7 +258,7 @@ impl UserMemory {
 
     /// The address space a core attaches to.
     ///
-    /// This is the whole point of reusing [`core::space`](crate::core::space)
+    /// This is the whole point of reusing [`core::space`](rsemu_core::space)
     /// rather than inventing a level-3 memory model: the same cores, the same
     /// snapshots and the same debugger work at all three levels because they
     /// all read guest memory the same way (§2, "Three levels of execution").
@@ -707,8 +707,8 @@ impl UserMemory {
     /// Write the whole map — its ranges and their bytes — to `sink`.
     ///
     /// Generic over [`Sink`] rather than taking a
-    /// [`ChunkWriter`](crate::core::state::ChunkWriter) because a
-    /// [`UserMemory`] is not a [`Device`](crate::core::Device) and has no
+    /// [`ChunkWriter`](rsemu_core::state::ChunkWriter) because a
+    /// [`UserMemory`] is not a [`Device`](rsemu_core::Device) and has no
     /// instance path of its own: the consumer decides which chunk it belongs
     /// in and what to call it.
     ///

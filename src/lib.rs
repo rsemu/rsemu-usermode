@@ -18,7 +18,7 @@
 //!
 //! | | |
 //! | --- | --- |
-//! | [`core::exec`](crate::core::exec) | a core that stops *at* a syscall instruction and says so |
+//! | [`core::exec`](rsemu_core::exec) | a core that stops *at* a syscall instruction and says so |
 //! | [`mem`] | a memory map with no devices in it |
 //! | [`sched`] | when guest threads run, and for how long |
 //! | [`journal`] | the one door non-deterministic answers come through |
@@ -72,7 +72,7 @@
 //! property of RISC-V is now measured.
 //!
 //! The static pair runs on `x86_64-unknown-linux-musl` too, through the
-//! x86 core's [`ExitingCore`](crate::core::exec::ExitingCore) — the first
+//! x86 core's [`ExitingCore`](rsemu_core::exec::ExitingCore) — the first
 //! architecture whose syscall interface is not `asm-generic`, so the
 //! consumer translates numbers and structures at its edge, and the first that
 //! needs a page table, because long mode has no translation-off state.
@@ -141,16 +141,16 @@
 //! Both are closed. The first: the exclusive monitor used to be per core, so
 //! two guest threads' `lr`/`sc` pairs were not coherent with each other. The
 //! second was never this module's to close either —
-//! [`Perms::EXEC`](crate::core::space::Perms::EXEC) was carried and not
+//! [`Perms::EXEC`](rsemu_core::space::Perms::EXEC) was carried and not
 //! enforced, because a guest's instruction fetch reached the address space
 //! indistinguishable from a load. It no longer is: a core marks a fetch with
-//! [`AccessPurpose::FETCH`](crate::core::space::AccessPurpose::FETCH) and the
+//! [`AccessPurpose::FETCH`](rsemu_core::space::AccessPurpose::FETCH) and the
 //! mapping is checked for execute permission. `mem`'s header says which half
 //! of that belongs here.
 //!
 //! # The cores that can be driven this way
 //!
-//! Any core that implements [`ExitingCore`](crate::core::exec::ExitingCore).
+//! Any core that implements [`ExitingCore`](rsemu_core::exec::ExitingCore).
 //! What differs between them is the unprivileged state a kernel would have
 //! established, and each core offers that through its own public surface:
 //!
@@ -204,34 +204,6 @@ extern crate alloc;
 
 /// Package version of this crate, for recording the build alongside a snapshot.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-
-// Path-preserving imports (rsemu docs/split/design.md §1.1). The code here
-// moved out of the rsemu monolith and still names `crate::core::…`,
-// `crate::dev::…` and so on; these resolve those paths to the crates that
-// hold them now. Transitional: the paths can be rewritten to the direct form
-// at leisure.
-#[allow(unused_imports)]
-use crate as usermode;
-#[allow(unused_imports)]
-use rsemu_core as core;
-#[allow(unused_imports)]
-use rsemu_core::host;
-#[allow(unused_imports)]
-use rsemu_core::machine;
-#[allow(unused_imports)]
-pub(crate) mod cpu {
-    #[cfg(test)]
-    pub(crate) use rsemu_cpu_arm as arm;
-    #[cfg(test)]
-    pub(crate) use rsemu_cpu_riscv as riscv;
-    #[cfg(test)]
-    pub(crate) use rsemu_cpu_x86 as x86;
-}
-#[allow(unused_imports)]
-pub(crate) mod dev {
-    pub(crate) use rsemu_core::dev::*;
-    pub(crate) use rsemu_core::dt::fdt;
-}
 
 pub mod clock;
 pub mod journal;

@@ -28,10 +28,10 @@
 //! calendar date adds its own epoch to it — and choosing that epoch is exactly
 //! the kind of policy §2.1 puts on the consumer's side of the line.
 
-use crate::core::clock::{ClockForest, DomainId, GlobalTime, OscillatorId, Rational};
-use crate::core::error::{Error, Result};
-use crate::core::state::{Sink, Source};
-use crate::core::sync::{self, LockRank};
+use rsemu_core::clock::{ClockForest, DomainId, GlobalTime, OscillatorId, Rational};
+use rsemu_core::error::{Error, Result};
+use rsemu_core::state::{Sink, Source};
+use rsemu_core::sync::{self, LockRank};
 
 /// The default rate: one tick per nanosecond.
 ///
@@ -184,7 +184,7 @@ impl GuestClock {
     /// Write the clock's position.
     ///
     /// The rate is *not* written: it is configuration the consumer chose, like
-    /// an [`ExitMask`](crate::core::exec::ExitMask), and a restore into a
+    /// an [`ExitMask`](rsemu_core::exec::ExitMask), and a restore into a
     /// differently-rated clock should be the consumer's error to catch rather
     /// than a silent reconfiguration.
     ///
@@ -223,7 +223,7 @@ impl Default for GuestClock {
 }
 
 /// Wrap a clock-forest error as a crate error.
-fn clock_error(e: &crate::core::clock::ClockError) -> Error {
+fn clock_error(e: &rsemu_core::clock::ClockError) -> Error {
     Error::Config {
         at: "guest clock".into(),
         message: alloc::format!("{e}"),

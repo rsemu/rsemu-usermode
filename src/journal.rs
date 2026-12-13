@@ -50,7 +50,7 @@
 //! scalar means — it does not have to be an errno, and this module does not
 //! know that Linux exists.
 //!
-//! # Why this is not [`core::record`](crate::core::record), reviewed
+//! # Why this is not [`core::record`](rsemu_core::record), reviewed
 //!
 //! Two modules in one tree both call themselves "the record/replay seam", and
 //! that is worth being sure about rather than merely comfortable with. The
@@ -89,14 +89,14 @@
 //! So the mechanisms stay two. What is **not** allowed to stay two is the file
 //! format, and that is what changed at this review:
 //! [`Journal::encode`] now writes a magic, a version and tagged entries exactly
-//! as [`InputLog::encode`](crate::core::record::InputLog::encode) does, and
+//! as [`InputLog::encode`](rsemu_core::record::InputLog::encode) does, and
 //! [`Journal::decode`] is held to the same parser contract with a fuzz target
 //! of its own. A session that has both ends up with two sections of one
 //! vocabulary rather than two file formats, which was always the stated goal
 //! and until now was only a claim.
 //!
 //! One thing a recording carries and this does not: a
-//! [`MachineShape`](crate::core::state::MachineShape). A recording needs one
+//! [`MachineShape`](rsemu_core::state::MachineShape). A recording needs one
 //! because a wrong board *silently accepts* input on a channel whose name
 //! happens to match. A journal needs none because a wrong program diverges at
 //! the first question whose tag or instant differs, which is a better check
@@ -104,10 +104,10 @@
 
 use alloc::vec::Vec;
 
-use crate::core::clock::GlobalTime;
-use crate::core::error::{Error, Result};
-use crate::core::state::{Sink, SliceSource, Source};
-use crate::core::sync::{self, LockRank};
+use rsemu_core::clock::GlobalTime;
+use rsemu_core::error::{Error, Result};
+use rsemu_core::state::{Sink, SliceSource, Source};
+use rsemu_core::sync::{self, LockRank};
 
 /// Magic at the start of every journal recording.
 ///
@@ -119,7 +119,7 @@ const MAGIC: [u8; 8] = *b"RSEMUJRN";
 /// The journal recording's container format version.
 ///
 /// Independent of both `core::state`'s `FORMAT_VERSION` and `core::record`'s
-/// [`LOG_FORMAT_VERSION`](crate::core::record::LOG_FORMAT_VERSION), because the
+/// [`LOG_FORMAT_VERSION`](rsemu_core::record::LOG_FORMAT_VERSION), because the
 /// three framings change for three different reasons.
 pub const JOURNAL_FORMAT_VERSION: u32 = 1;
 
@@ -348,7 +348,7 @@ impl Journal {
     /// Encode the recording: the trace file `rsemu record` would produce and
     /// `rsemu replay` would take (§2's binary surface).
     ///
-    /// Framed exactly as [`InputLog::encode`](crate::core::record::InputLog::encode)
+    /// Framed exactly as [`InputLog::encode`](rsemu_core::record::InputLog::encode)
     /// is — magic, a format version of its own, tagged entries, an end tag —
     /// so the two seams write two *sections* rather than two file formats. See
     /// the module documentation for what is deliberately different.
@@ -457,7 +457,7 @@ impl Journal {
     /// forms cannot drift apart.
     ///
     /// Note what is *not* possible here and is in
-    /// [`core::record`](crate::core::record): re-deriving the cursor on load.
+    /// [`core::record`](rsemu_core::record): re-deriving the cursor on load.
     /// A recorder seeks its log by the restored instant, because an instant is
     /// a key there. Here the key is sequence position, two answers may share an
     /// instant, and nothing in the guest's state names the position — so the
