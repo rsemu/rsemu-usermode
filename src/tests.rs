@@ -1535,4 +1535,74 @@ mod arm32_guest {
         assert_eq!(exit.access, Access::Execute);
         assert_eq!(exit.address, MESSAGE);
     }
+
+    /// `BKPT #imm16`, A1 (A8.8.24): `cond 0001 0010 imm12 0111 imm4`.
+    const fn bkpt(imm: u32) -> u32 {
+        0xe120_0070 | ((imm >> 4) << 8) | (imm & 0xf)
+    }
+
+    /// `BKPT #imm8`, Thumb T1 (A8.8.24).
+    const fn t_bkpt(imm8: u16) -> u16 {
+        0xbe00 | (imm8 & 0xff)
+    }
+
+    /// A `BKPT` in a process nobody is debugging is the Prefetch Abort the
+    /// architecture makes it (DDI 0406C B1.9.7, C3.2.1), handed to the
+    /// consumer because there is no kernel in the guest to take it: a fault
+    /// at the instruction with the debug-event `IFSR`, which is a Linux
+    /// process's `SIGTRAP`.
+    #[test]
+    fn a_bkpt_under_the_user_mask_is_a_debug_event_fault_at_the_instruction() {
+        use rsemu_cpu_arm::aprofile::fault_detail;
+
+        let arm: Vec<u8> = [mov(0, 42), bkpt(0xab), mov(0, 7), SVC]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        let thumb: Vec<u8> = [t_movs(0, 42), t_bkpt(0xab), t_movs(0, 7), T_SVC]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        for (code, is_thumb, at, len) in [(&arm, false, TEXT + 4, 4), (&thumb, true, TEXT + 2, 2)] {
+            let (_mem, cpu) = boot(code, b"x", is_thumb);
+            cpu.set_exit_mask(ExitMask::USER);
+            let threads = ThreadSet::new(Arc::new(GuestClock::new()));
+            threads.insert(Arc::clone(&cpu) as Arc<dyn ExitingCore>);
+            let next = || loop {
+                let stop = threads.run_next().expect("the guest is runnable");
+                if let Some(exit) = stop.exit {
+                    break exit;
+                }
+            };
+
+            let exit = next();
+            assert_eq!(exit.reason, ExitReason::FAULT, "{exit:#x?}");
+            assert_eq!((exit.pc, u64::from(exit.len)), (at, len));
+            assert_eq!(ExitingCore::pc(&*cpu), at, "the core is at the BKPT");
+            assert_eq!((exit.access, exit.address), (Access::Execute, at));
+            assert_eq!(
+                exit.detail & fault_detail::VECTOR,
+                fault_detail::PREFETCH_ABORT
+            );
+            assert_eq!(
+                u64::from(fault_detail::fsr(exit.detail)),
+                fault_detail::IFSR_DEBUG
+            );
+            assert_eq!(cpu.reg(0), 42, "everything before it ran");
+            assert_eq!(cpu.is_thumb(), is_thumb);
+
+            // A consumer that emulates steps over it and the guest goes on.
+            ExitingCore::set_pc(&*cpu, at + len);
+            let exit = next();
+            assert_eq!(exit.reason, ExitReason::SYSCALL, "{exit:#x?}");
+            assert_eq!(cpu.reg(0), 7);
+
+            // A debugger names `BREAKPOINT` and is given the immediate.
+            let (_mem, cpu) = boot(code, b"x", is_thumb);
+            cpu.set_exit_mask(ExitMask::USER.with(ExitReason::BREAKPOINT));
+            let exit = cpu.run_to_exit_ticks(100).exit.expect("the BKPT exits");
+            assert_eq!(exit.reason, ExitReason::BREAKPOINT, "{exit:#x?}");
+            assert_eq!((exit.pc, exit.detail), (at, 0xab));
+        }
+    }
 }
