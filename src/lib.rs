@@ -160,7 +160,7 @@
 //! | Core | Unprivileged state | Thread pointer | Syscall number, arguments, result |
 //! | --- | --- | --- | --- |
 //! | RISC-V (`cpu-riscv`) | `Csrs::priv_mode = User`, `mstatus.FS` on | `x4` (`tp`) | `a7`; `a0`..`a5`; `a0` |
-//! | AArch64 (`cpu-arm-a64`) | `SysRegs::el = El0`, `cpacr` `FPEN = 0b11`, `sctlr` `DZE`, `UCT`, `UCI` and `SA0` | `SysRegs::tpidr_el0` | `x8`; `x0`..`x5`; `x0` |
+//! | AArch64 (`cpu-arm-a64`) | `SysRegs::el = El0`, `cpacr` `FPEN = 0b11`, `sctlr` `DZE`, `UCT`, `UCI` and `SA0`, `cntkctl` `EL0VCTEN`, and a counter rate (`Config::with_counter`) | `SysRegs::tpidr_el0` | `x8`; `x0`..`x5`; `x0` |
 //! | 32-bit ARM (`cpu-arm-aprofile`) | `Arm::enter_user_mode` | `Arm::set_tpidruro` | `R7`; `R0`..`R6`; `R0` (Linux EABI) |
 //!
 //! The 32-bit core needs a part with an ARMv6K-or-later CP15 for the
@@ -178,6 +178,53 @@
 //! `FAULT` exit the host has to answer in the kernel's place. `SA0` is the
 //! stack pointer alignment check at EL0, a process's `SIGBUS`. `M`, `A` and
 //! `E0E` stay clear: no MMU, unaligned accesses allowed, little-endian data.
+//!
+//! `CNTKCTL_EL1` (`rsemu_cpu_arm::a64::sysreg::cntkctl`) resets to zero, which
+//! traps every EL0 read of the generic timer. A Linux process finds
+//! `EL0VCTEN` set: it may read the virtual counter `CNTVCT_EL0`, and
+//! `CNTFRQ_EL0`, which either counter enable opens (DDI 0487 D11.2). The
+//! physical counter stays the kernel's, so `EL0PCTEN` is left clear, and so
+//! are the timer-control enables. What the two registers read is the
+//! embedder's to say and is never the host's clock: `Config::with_counter(hz,
+//! div)` makes `CNTFRQ_EL0` read `hz` and the count the core's own ticks
+//! divided by `div`, so a replayed run reads the same counts. `proof.rs`
+//! reports [`DEFAULT_HZ`] with a divisor of one — the [`GuestClock`]'s rate,
+//! one count per tick. The count is **per core**, and a guest thread is a
+//! core: it is monotonic within a thread, starts at zero in a new one, and is
+//! not the process-wide [`GuestClock`].
+//!
+//! # Exceptions with no kernel to take them
+//!
+//! Under [`ExitMask::USER`](rsemu_core::exec::ExitMask::USER) every
+//! synchronous exception an unprivileged guest raises leaves the core as
+//! [`ExitReason::FAULT`] with the program counter **at the instruction**,
+//! rather than vectoring into a privileged level that has no handler. The
+//! consumer is the kernel: it delivers a signal, or emulates the instruction
+//! and resumes after it ([`Exit::len`](rsemu_core::exec::Exit::len) past
+//! [`Exit::pc`](rsemu_core::exec::Exit::pc)). On the ARM cores the exit's
+//! detail says which exception it was:
+//!
+//! | Guest | Exit detail | What a Linux-shaped consumer answers |
+//! | --- | --- | --- |
+//! | A64, an encoding the part lacks | `ESR_EL1` `EC` 0x00 in bits 31:26 | `SIGILL` |
+//! | A64 `WFI` (`SCTLR_EL1.nTWI` clear) | `EC` 0x01, `ISS` below it | step over it, or yield the thread first; a strict host may refuse it |
+//! | A64 `MRS`/`MSR`/`SYS` that `SCTLR_EL1` or `CNTKCTL_EL1` does not open | `EC` 0x18; the `ISS` names the register and `Rt` | emulate the access, or `SIGILL` |
+//! | A64 misaligned `PC` or `SP` | `EC` 0x22 or 0x26 | `SIGBUS` |
+//! | A64 `BRK #imm` | `EC` 0x3c, the immediate in the `ISS` | `SIGTRAP` |
+//! | AArch32 `BKPT` | `fault_detail::PREFETCH_ABORT` with `fault_detail::IFSR_DEBUG` as the fault status; `Access::Execute` at the instruction | `SIGTRAP` |
+//!
+//! A mask that also names
+//! [`ExitReason::BREAKPOINT`](rsemu_core::exec::ExitReason::BREAKPOINT) gets
+//! that exit for `BRK` and `BKPT` instead, which is the debugger's form.
+//! `proof.rs` holds the A64 rows and its `a64::answer` is the table above as
+//! code; this module's tests hold the AArch32 one. Nothing in this crate maps
+//! an exit to a signal — a signal number is the consumer's ABI.
+//!
+//! The 32-bit core's optional instruction sets are `Arm::features()`
+//! (Advanced SIMD, CRC32, AES, PMULL, SHA-1, SHA-2), named after the Linux
+//! `HWCAP`/`HWCAP2` bits so a consumer building an AArch32 auxiliary vector
+//! derives it from the core rather than from a table of parts. This crate
+//! builds no AArch32 auxiliary vector: its 32-bit guest is hand-assembled.
 //!
 //! # Driving it
 //!
