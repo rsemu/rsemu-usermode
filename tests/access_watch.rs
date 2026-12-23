@@ -1017,14 +1017,17 @@ mod x86 {
 mod a64 {
     use super::*;
 
-    use rsemu_cpu_arm::a64::sysreg::El;
+    use rsemu_cpu_arm::a64::sysreg::{El, sctlr};
     use rsemu_cpu_arm::a64::{Config, Cpu};
 
     const CODE: u64 = 0x0040_0000;
     const DATA: u64 = 0x1000_0000;
 
-    /// A core at EL0 with the MMU off and floating point enabled: what a
-    /// level-3 host enters an AArch64 process in.
+    /// A core at EL0 with the MMU off, floating point enabled, and the
+    /// `SCTLR_EL1` enables a process relies on set — `DZE` for `DC ZVA`,
+    /// `UCT` for `CTR_EL0`, `UCI` for the cache maintenance instructions
+    /// (DDI 0487 D1, "EL1 configurable controls"): what a level-3 host
+    /// enters an AArch64 process in.
     fn boot_with(code: &[u32]) -> World {
         let mem = Arc::new(UserMemory::new(48));
         let bytes: Vec<u8> = code.iter().flat_map(|word| word.to_le_bytes()).collect();
@@ -1035,7 +1038,7 @@ mod a64 {
         let mut regs = cpu.sysregs();
         regs.el = El::El0;
         regs.cpacr = 0b11 << 20;
-        regs.sctlr = 0;
+        regs.sctlr = sctlr::DZE | sctlr::UCT | sctlr::UCI;
         regs.daif = 0;
         cpu.set_sysregs(regs);
         cpu.set_exit_mask(ExitMask::USER);
@@ -1136,6 +1139,110 @@ mod a64 {
         w.expected = vec![w.rec(Store, 0x14, 0x1ffe, 4, 0x1122_3344)];
         w
     }
+
+    /// `DC ZVA` on an address inside the armed buffer: the 64-byte block
+    /// `0x100..0x140`, of which the buffer is the first half.
+    #[rustfmt::skip]
+    const ZVA: &[u32] = &[
+        0xd2a2_0009, // 00: mov  x9, #0x10000000
+        0x9104_8d29, // 04: add  x9, x9, #0x123
+        0xd50b_7429, // 08: dc   zva, x9
+        0xd280_0008, // 0c: mov  x8, #0
+        0xd400_0001, // 10: svc  #0
+    ];
+
+    /// How many bytes `DC ZVA` zeroes on this core: `DCZID_EL0.BS` is 4.
+    pub(super) const ZVA_BYTES: u64 = 64;
+
+    /// The block and sixteen bytes either side of it start as `0xa5`, so
+    /// that zero is something the guest did.
+    pub(super) fn zva() -> World {
+        let mut w = boot_with(ZVA);
+        let fill = [0xa5; 0x10 + ZVA_BYTES as usize + 0x10];
+        w.mem.write_bytes(DATA + BUF - 0x10, &fill).unwrap();
+        // One instruction, and a block wider than a record: it is cut into
+        // records of `MemAccess::MAX_WIDTH` bytes, lowest address first.
+        w.expected = vec![
+            w.wide(Store, 0x08, BUF, &[0; 32]),
+            w.wide(Store, 0x08, BUF + 0x20, &[0; 32]),
+        ];
+        w
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A block zeroed by `DC ZVA`
+// ---------------------------------------------------------------------------
+
+/// `DC ZVA` is a store, and the observer sees it as one: with `SCTLR_EL1.DZE`
+/// set the instruction runs at EL0, the block is zero afterwards, and every
+/// byte of it is in the log — so a watch armed on part of the block gets the
+/// records that touch that part, and write coverage of a `memset` that zeroes
+/// this way is as exact as one that stores.
+#[test]
+fn aarch64_a_block_zeroed_by_dc_zva_is_stored_and_reported() {
+    let block = BUF..BUF + a64::ZVA_BYTES;
+    let zeroed = |world: &World| {
+        let bytes = world.data_bytes(&world.mem);
+        let (start, end) = (block.start as usize, block.end as usize);
+        assert_eq!(bytes[start - 0x10..start], [0xa5; 0x10], "below the block");
+        assert!(bytes[start..end].iter().all(|b| *b == 0), "the block");
+        assert_eq!(bytes[end..end + 0x10], [0xa5; 0x10], "above the block");
+    };
+
+    // Everything: the two halves of the block, from the one instruction.
+    let world = a64::zva();
+    let log = world.log_everything(AccessKinds::ALL);
+    let events = serve(&world, &|| log.len(), None);
+    assert_eq!(events, [Event::Syscall { nr: 0, seen: 2 }]);
+    assert_eq!(briefs(&log.take()), world.expected);
+    zeroed(&world);
+
+    // Armed on the buffer, the first half of the block: the one record
+    // that lands in it, and the other half zeroed all the same.
+    let world = a64::zva();
+    let log = Arc::new(AccessLog::new());
+    let mut set = WatchSet::new();
+    set.watch(
+        AccessKinds::STORE,
+        world.data + BUF..world.data + BUF + BUF_LEN,
+    );
+    world.attach(AccessWatch::new(set, log.clone()));
+    let _ = serve(&world, &|| log.len(), None);
+    assert_eq!(briefs(&log.take()), world.expected[..1]);
+    zeroed(&world);
+
+    // An observer that stops on the block's last byte gets its `WATCH`
+    // exit once the instruction is done, the whole block reported, and the
+    // exit names the record that touched the byte.
+    let world = a64::zva();
+    let mut stop = WatchSet::new();
+    let last = world.data + block.end - 1;
+    stop.watch(AccessKinds::STORE, last..last + 1);
+    let observer = Arc::new(StopOn {
+        stop,
+        seen: Mutex::new(Vec::new()),
+    });
+    world.attach(AccessWatch::everything(
+        AccessKinds::STORE,
+        observer.clone(),
+    ));
+    let events = serve(&world, &|| observer.seen.lock().unwrap().len(), None);
+    assert_eq!(
+        events,
+        [
+            Event::Watch {
+                pc: world.code + 0x08,
+                address: world.data + BUF + 0x20,
+                access: Access::Write,
+                width: 32,
+                resume: world.code + 0x0c,
+                seen: 2,
+            },
+            Event::Syscall { nr: 0, seen: 2 },
+        ]
+    );
+    zeroed(&world);
 }
 
 // ---------------------------------------------------------------------------

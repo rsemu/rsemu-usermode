@@ -1580,7 +1580,7 @@ mod a64 {
 
     use rsemu_core::exec::{ExitMask, ExitingCore};
     use rsemu_core::space::AddressSpace;
-    use rsemu_cpu_arm::a64::sysreg::El;
+    use rsemu_cpu_arm::a64::sysreg::{El, sctlr};
     use rsemu_cpu_arm::a64::{Config, Cpu};
 
     use super::{Abi, Arch, Asm, Class, Elf, Endian, Reservation, Thread, UserMemory, le32};
@@ -1705,6 +1705,9 @@ mod a64 {
     ///   the address space the guest sees. Level 3's whole memory model is
     ///   "there is no page table", and turning the MMU on would need one.
     ///
+    /// * **[`USER_SCTLR`]** for the rest of `SCTLR_EL1`: the instructions and
+    ///   registers the architecture leaves to EL1 to hand to EL0, handed over.
+    ///
     /// The *part* is a parameter because a level-3 process is entitled to be
     /// run on more than one: [`ARCH`] is a [`Config::cortex_a53`] and
     /// [`ARCH_LSE`] a [`Config::neoverse_n1`], and the pair is what turns
@@ -1715,12 +1718,50 @@ mod a64 {
         let mut regs = cpu.sysregs();
         regs.el = El::El0;
         regs.cpacr = 0b11 << 20;
-        regs.sctlr = 0;
+        regs.sctlr = USER_SCTLR;
         regs.daif = 0;
         cpu.set_sysregs(regs);
         cpu.set_exit_mask(ExitMask::USER);
         cpu
     }
+
+    /// `SCTLR_EL1` as a process finds it: the EL0 enables a Linux process
+    /// relies on set, everything else clear.
+    ///
+    /// DDI 0487 D1 "EL1 configurable controls" and the `SCTLR_EL1` register
+    /// description give EL1 a handful of bits that decide what EL0 may do
+    /// without trapping. A reset core has them clear, which is right for a
+    /// kernel that has not started yet and wrong for a process: level 3 has
+    /// no EL1 to take the trap and emulate the access, so each one would be
+    /// a fault the host has to answer. The three a process depends on:
+    ///
+    /// * **`DZE`** (bit 14): `DC ZVA` executes at EL0, and `DCZID_EL0.DZP`
+    ///   reads as zero there. A C library reads `DCZID_EL0` once and, finding
+    ///   `DZP` clear, zeroes large blocks in `memset` with `DC ZVA`; told
+    ///   `DZP = 1` it falls back to stores, so the bit decides which code a
+    ///   guest runs rather than whether it runs.
+    /// * **`UCT`** (bit 15): `MRS CTR_EL0` reads at EL0. It is how anything
+    ///   that writes code — a JIT, a dynamic loader's `__clear_cache` — finds
+    ///   the cache line size to step by.
+    /// * **`UCI`** (bit 26): `DC CVAU`, `DC CVAC`, `DC CIVAC` and `IC IVAU`
+    ///   execute at EL0, which is what that code then does with the line
+    ///   size.
+    ///
+    /// What stays clear, each for a reason:
+    ///
+    /// * `M` (bit 0): no MMU, as [`cpu`] says.
+    /// * `A` (bit 1): an unaligned load or store is not a fault. AArch64
+    ///   Linux user code is compiled assuming so.
+    /// * `E0E` (bit 24): EL0 data is little-endian, as [`ELF`] says.
+    /// * `UMA` (bit 9): `MSR DAIF` at EL0 traps. A process does not get to
+    ///   mask interrupts.
+    /// * `nTWI` (bit 16): a `WFI` at EL0 that would wait is trapped rather
+    ///   than parking a thread on an interrupt level 3 has no device to
+    ///   raise. No process executes one.
+    /// * `EnIA`, `EnIB`, `EnDA`, `EnDB`: pointer authentication is off, and
+    ///   [`HWCAP`] does not advertise it. The `HINT`-space forms a compiler
+    ///   emits unconditionally are `NOP`s then.
+    const USER_SCTLR: u64 = sctlr::DZE | sctlr::UCT | sctlr::UCI;
 
     impl Thread for A64 {
         fn core(&self) -> Arc<dyn ExitingCore> {
@@ -1852,6 +1893,169 @@ mod a64 {
         asm: ASM,
         abi: Abi::ASM_GENERIC,
     };
+
+    /// Where the tests below put their code and their data.
+    const TEST_CODE: u64 = 0x0040_0000;
+    const TEST_DATA: u64 = 0x1000_0000;
+
+    /// A core as [`cpu`] leaves it, about to run `code` at EL0 over one page
+    /// of data filled with `0xa5`.
+    fn boot(code: &[u32]) -> (Arc<UserMemory>, Arc<Cpu>) {
+        use super::{PAGE_SIZE, Prot};
+
+        let mem = Arc::new(UserMemory::new(48));
+        mem.map_at(TEST_CODE, PAGE_SIZE, Prot::RX, "text").unwrap();
+        mem.init_bytes(TEST_CODE, &le32(code)).unwrap();
+        mem.map_at(TEST_DATA, PAGE_SIZE, Prot::RW, "data").unwrap();
+        mem.init_bytes(TEST_DATA, &[0xa5; PAGE_SIZE as usize])
+            .unwrap();
+        let cpu = cpu(mem.space(), Config::cortex_a53());
+        cpu.set_pc(TEST_CODE);
+        cpu.set_sp(TEST_DATA + 0x800);
+        (mem, cpu)
+    }
+
+    /// Run to the first exit.
+    fn first_exit(cpu: &Cpu) -> rsemu_core::exec::Exit {
+        use rsemu_core::sched::Budget;
+
+        for _ in 0..1_000 {
+            if let Some(exit) = cpu.run_to_exit(Budget::of(1_000)).exit {
+                return exit;
+            }
+        }
+        panic!("the guest never left the core");
+    }
+
+    /// The exception class in a fault's detail: `ESR_EL1.EC`, bits 31:26.
+    const fn ec(exit: &rsemu_core::exec::Exit) -> u64 {
+        exit.detail >> 26
+    }
+
+    /// `mov x9, #0x10000000` then `add x9, x9, #0x148`: an address in the
+    /// middle of the 64-byte block at `TEST_DATA + 0x140`.
+    const X9_IN_BLOCK: [u32; 2] = [0xd2a2_0009, 0x9105_2129];
+
+    /// `dc zva, x9` — `SYS #3, C7, C4, #1, x9` (DDI 0487 C5.3).
+    const DC_ZVA_X9: u32 = 0xd50b_7429;
+    /// `mrs x0, dczid_el0` — `op0` 3, `op1` 3, `CRn` 0, `CRm` 0, `op2` 7.
+    const MRS_X0_DCZID: u32 = 0xd53b_00e0;
+    /// `mrs x1, ctr_el0` — the same with `op2` 1.
+    const MRS_X1_CTR: u32 = 0xd53b_0021;
+    /// `svc #0`.
+    const SVC_WORD: u32 = 0xd400_0001;
+
+    #[test]
+    fn a_process_may_zero_a_block_and_flush_the_caches() {
+        use rsemu_core::exec::ExitReason;
+
+        let (mem, cpu) = boot(&[
+            MRS_X0_DCZID,   // 00: mrs x0, dczid_el0
+            MRS_X1_CTR,     // 04: mrs x1, ctr_el0
+            X9_IN_BLOCK[0], // 08: mov x9, #0x10000000
+            X9_IN_BLOCK[1], // 0c: add x9, x9, #0x148
+            DC_ZVA_X9,      // 10: dc  zva, x9
+            0xd50b_7b29,    // 14: dc  cvau, x9
+            0xd50b_7a29,    // 18: dc  cvac, x9
+            0xd50b_7e29,    // 1c: dc  civac, x9
+            0xd50b_7529,    // 20: ic  ivau, x9
+            SVC_WORD,       // 24: svc #0
+        ]);
+        let exit = first_exit(&cpu);
+        assert_eq!(exit.reason, ExitReason::SYSCALL, "{exit:#x?}");
+        assert_eq!(exit.pc, TEST_CODE + 0x24);
+
+        // `DCZID_EL0`: `DZP` (bit 4) clear — `DC ZVA` is permitted — and
+        // `BS` (bits 3:0) the log2 of the block size in words, which for the
+        // 64 bytes this core zeroes is 4.
+        assert_eq!(cpu.x(0), 4);
+        // `CTR_EL0` as the part reports it, rather than a trap.
+        assert_eq!(cpu.x(1), Config::CTR);
+
+        // The 64-byte block holding the address is zero, whichever byte of
+        // it the register named, and nothing either side of it is.
+        let mut held = [0u8; 0xc0];
+        mem.read_bytes(TEST_DATA + 0x100, &mut held).unwrap();
+        assert_eq!(held[..0x40], [0xa5; 0x40]);
+        assert_eq!(held[0x40..0x80], [0; 0x40]);
+        assert_eq!(held[0x80..], [0xa5; 0x40]);
+    }
+
+    #[test]
+    fn what_a_process_is_not_given_stays_as_it_was() {
+        use rsemu_core::exec::ExitReason;
+
+        let space = Arc::clone(UserMemory::new(48).space());
+        let regs = cpu(&space, Config::cortex_a53()).sysregs();
+        assert_eq!(regs.el, El::El0);
+        for (bit, name) in [
+            (sctlr::M, "M"),
+            (sctlr::A, "A"),
+            (sctlr::UMA, "UMA"),
+            (sctlr::NTWI, "nTWI"),
+            (sctlr::E0E, "E0E"),
+            (sctlr::EE, "EE"),
+            (sctlr::WXN, "WXN"),
+            (sctlr::EN_ALL, "EnIA/EnIB/EnDA/EnDB"),
+        ] {
+            assert_eq!(regs.sctlr & bit, 0, "SCTLR_EL1.{name}");
+        }
+
+        // `A` clear, acted on: a doubleword store and load at an odd
+        // address are not faults.
+        let (mem, cpu) = boot(&[
+            X9_IN_BLOCK[0], // 00: mov  x9, #0x10000000
+            0xf808_1129,    // 04: stur x9, [x9, #0x81]
+            0xf848_112a,    // 08: ldur x10, [x9, #0x81]
+            SVC_WORD,       // 0c: svc  #0
+        ]);
+        let exit = first_exit(&cpu);
+        assert_eq!(exit.reason, ExitReason::SYSCALL, "{exit:#x?}");
+        assert_eq!(cpu.x(10), TEST_DATA);
+        let mut held = [0u8; 8];
+        mem.read_bytes(TEST_DATA + 0x81, &mut held).unwrap();
+        assert_eq!(u64::from_le_bytes(held), TEST_DATA);
+
+        // `UMA` clear, acted on: `msr daifset, #2` (`op1` 3, `CRn` 4,
+        // `op2` 6) is trapped — exception class 0x18, "trapped MSR, MRS or
+        // system instruction" — and comes out as a fault at the instruction.
+        let (_mem, cpu) = boot(&[0xd503_42df]);
+        let exit = first_exit(&cpu);
+        assert_eq!(exit.reason, ExitReason::FAULT, "{exit:#x?}");
+        assert_eq!((exit.pc, ec(&exit)), (TEST_CODE, 0x18));
+    }
+
+    /// What [`USER_SCTLR`] is for, shown by taking it away: the state the
+    /// proof ran in before it set the enables.
+    #[test]
+    fn without_the_enables_a_process_is_told_not_to_and_faults_if_it_does() {
+        use rsemu_core::exec::ExitReason;
+
+        let run = |code: &[u32]| {
+            let (mem, cpu) = boot(code);
+            let mut regs = cpu.sysregs();
+            regs.sctlr = 0;
+            cpu.set_sysregs(regs);
+            let exit = first_exit(&cpu);
+            (mem, cpu, exit)
+        };
+
+        // `DCZID_EL0` is readable either way, and says `DZP`.
+        let (_, cpu, exit) = run(&[MRS_X0_DCZID, SVC_WORD]);
+        assert_eq!(exit.reason, ExitReason::SYSCALL, "{exit:#x?}");
+        assert_eq!(cpu.x(0), (1 << 4) | 4);
+
+        // A guest that executes `DC ZVA` anyway traps, and so do a read of
+        // `CTR_EL0` and a cache maintenance instruction.
+        for word in [DC_ZVA_X9, MRS_X1_CTR, 0xd50b_7b29] {
+            let (mem, _, exit) = run(&[X9_IN_BLOCK[0], X9_IN_BLOCK[1], word]);
+            assert_eq!(exit.reason, ExitReason::FAULT, "{word:#x}: {exit:#x?}");
+            assert_eq!((exit.pc, ec(&exit)), (TEST_CODE + 8, 0x18), "{word:#x}");
+            let mut held = [0u8; 0x40];
+            mem.read_bytes(TEST_DATA + 0x140, &mut held).unwrap();
+            assert_eq!(held, [0xa5; 0x40], "{word:#x}");
+        }
+    }
 }
 
 /// `EM_X86_64`.
