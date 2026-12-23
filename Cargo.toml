@@ -39,8 +39,8 @@ rsemu-core = { version = "0.2.10", default-features = false, optional = true }
 
 [dev-dependencies]
 rsemu-cpu-riscv = { version = "0.2", features = ["cpu-riscv"] }
-rsemu-cpu-x86 = { version = "0.4.7" }
-rsemu-cpu-arm = { version = "0.4.16", features = ["cpu-arm-a64", "cpu-arm-aprofile"] }
+rsemu-cpu-x86 = { version = "0.4.8" }
+rsemu-cpu-arm = { version = "0.4.17", features = ["cpu-arm-a64", "cpu-arm-aprofile"] }
 
 [features]
 # `std` is a default feature, as in rsemu: `--no-default-features` is the

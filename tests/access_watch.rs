@@ -1281,39 +1281,17 @@ worlds! {
 // Where a store meets the edge of a mapping
 // ---------------------------------------------------------------------------
 //
-// Three expectations that are not yet met in every world. The ignored ones
-// are two defects in rsemu-cpu-x86 0.4.7, which this crate cannot fix; each
-// is the reproducer, and passes as written once the core is corrected.
-
-/// With paging off the x86 core reports a refused access at the address of
-/// its first byte, whichever byte was refused. A demand-paging host is told
-/// to map a page that is already there, and `resolve_write_fault` is asked
-/// about a range that is not shared.
-macro_rules! first_byte {
-    () => {
-        "rsemu-cpu-x86 0.4.7: with paging off, a refused access that crosses a page \
-         boundary faults at the address of its first byte, not of the byte refused"
-    };
-}
-
-/// A store the address space refuses part-way has already written the bytes
-/// before the boundary; the x86 core rolls its registers back, reports no
-/// store, and leaves them in memory.
-macro_rules! torn {
-    () => {
-        "rsemu-cpu-x86 0.4.7: a store refused part-way has written the bytes before the \
-         boundary and reports nothing"
-    };
-}
+// These were the reproducers for two defects in rsemu-cpu-x86 0.4.7, fixed in
+// 0.4.8: with paging off a refused access that crossed a page boundary
+// faulted at the address of its first byte, and a store refused part-way had
+// already written the bytes before the boundary.
 
 #[test]
-#[ignore = first_byte!()]
 fn x86_16_bit_protected_a_store_that_runs_off_the_map() {
     a_store_that_runs_off_the_map(x86::split16(), 0);
 }
 
 #[test]
-#[ignore = first_byte!()]
 fn x86_32_bit_a_store_that_runs_off_the_map() {
     a_store_that_runs_off_the_map(x86::split32(), 0);
 }
@@ -1329,19 +1307,16 @@ fn aarch64_a_store_that_runs_off_the_map() {
 }
 
 #[test]
-#[ignore = torn!()]
 fn x86_16_bit_protected_the_log_matches_memory_at_the_fault() {
     the_log_matches_memory_at_the_fault(x86::split16());
 }
 
 #[test]
-#[ignore = torn!()]
 fn x86_32_bit_the_log_matches_memory_at_the_fault() {
     the_log_matches_memory_at_the_fault(x86::split32());
 }
 
 #[test]
-#[ignore = torn!()]
 fn x86_64_bit_the_log_matches_memory_at_the_fault() {
     the_log_matches_memory_at_the_fault(x86::split64());
 }
@@ -1352,13 +1327,11 @@ fn aarch64_the_log_matches_memory_at_the_fault() {
 }
 
 #[test]
-#[ignore = first_byte!()]
 fn x86_16_bit_protected_a_copy_on_write_fault_does_not_disturb_the_log() {
     a_copy_on_write_fault_does_not_disturb_the_log(x86::boot16(), false);
 }
 
 #[test]
-#[ignore = first_byte!()]
 fn x86_32_bit_a_copy_on_write_fault_does_not_disturb_the_log() {
     a_copy_on_write_fault_does_not_disturb_the_log(x86::boot32(), false);
 }
