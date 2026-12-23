@@ -1026,8 +1026,9 @@ mod a64 {
     /// A core at EL0 with the MMU off, floating point enabled, and the
     /// `SCTLR_EL1` enables a process relies on set — `DZE` for `DC ZVA`,
     /// `UCT` for `CTR_EL0`, `UCI` for the cache maintenance instructions
-    /// (DDI 0487 D1, "EL1 configurable controls"): what a level-3 host
-    /// enters an AArch64 process in.
+    /// (DDI 0487 D1, "EL1 configurable controls") — and with `SA0`, the
+    /// stack pointer alignment check at EL0: what a level-3 host enters an
+    /// AArch64 process in.
     fn boot_with(code: &[u32]) -> World {
         let mem = Arc::new(UserMemory::new(48));
         let bytes: Vec<u8> = code.iter().flat_map(|word| word.to_le_bytes()).collect();
@@ -1038,7 +1039,7 @@ mod a64 {
         let mut regs = cpu.sysregs();
         regs.el = El::El0;
         regs.cpacr = 0b11 << 20;
-        regs.sctlr = sctlr::DZE | sctlr::UCT | sctlr::UCI;
+        regs.sctlr = sctlr::DZE | sctlr::UCT | sctlr::UCI | sctlr::SA0;
         regs.daif = 0;
         cpu.set_sysregs(regs);
         cpu.set_exit_mask(ExitMask::USER);

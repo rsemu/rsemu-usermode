@@ -160,7 +160,7 @@
 //! | Core | Unprivileged state | Thread pointer | Syscall number, arguments, result |
 //! | --- | --- | --- | --- |
 //! | RISC-V (`cpu-riscv`) | `Csrs::priv_mode = User`, `mstatus.FS` on | `x4` (`tp`) | `a7`; `a0`..`a5`; `a0` |
-//! | AArch64 (`cpu-arm-a64`) | `SysRegs::el = El0`, `cpacr` `FPEN = 0b11`, `sctlr` `DZE`, `UCT` and `UCI` | `SysRegs::tpidr_el0` | `x8`; `x0`..`x5`; `x0` |
+//! | AArch64 (`cpu-arm-a64`) | `SysRegs::el = El0`, `cpacr` `FPEN = 0b11`, `sctlr` `DZE`, `UCT`, `UCI` and `SA0` | `SysRegs::tpidr_el0` | `x8`; `x0`..`x5`; `x0` |
 //! | 32-bit ARM (`cpu-arm-aprofile`) | `Arm::enter_user_mode` | `Arm::set_tpidruro` | `R7`; `R0`..`R6`; `R0` (Linux EABI) |
 //!
 //! The 32-bit core needs a part with an ARMv6K-or-later CP15 for the
@@ -169,13 +169,14 @@
 //! `proof.rs` runs real binaries on the first two; the third has a
 //! hand-assembled guest in this module's tests.
 //!
-//! The three `SCTLR_EL1` bits are the EL0 enables a Linux process finds set
+//! The first three `SCTLR_EL1` bits are the EL0 enables a Linux process finds set
 //! (`rsemu_cpu_arm::a64::sysreg::sctlr`): `DZE` lets it execute `DC ZVA` and
 //! makes `DCZID_EL0.DZP` read as zero, which is what a C library's `memset`
 //! looks at before zeroing that way; `UCT` lets it read `CTR_EL0`; `UCI`
 //! lets it execute `DC CVAU`, `DC CVAC`, `DC CIVAC` and `IC IVAU`, which is
 //! how code that writes code flushes it. Left clear, each of those is a
-//! `FAULT` exit the host has to answer in the kernel's place. `M`, `A` and
+//! `FAULT` exit the host has to answer in the kernel's place. `SA0` is the
+//! stack pointer alignment check at EL0, a process's `SIGBUS`. `M`, `A` and
 //! `E0E` stay clear: no MMU, unaligned accesses allowed, little-endian data.
 //!
 //! # Driving it

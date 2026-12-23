@@ -1747,6 +1747,14 @@ mod a64 {
     ///   execute at EL0, which is what that code then does with the line
     ///   size.
     ///
+    /// And one that is not an enable but is part of what a process finds:
+    ///
+    /// * **`SA0`** (bit 4): a load or store whose base register is a stack
+    ///   pointer that is not 16-byte aligned is an SP alignment fault at EL0
+    ///   (`CheckSPAlignment()`), which a Linux process sees as `SIGBUS`. The
+    ///   procedure call standard keeps `SP` aligned, so a correct guest
+    ///   never notices, and one that would crash on hardware crashes here.
+    ///
     /// What stays clear, each for a reason:
     ///
     /// * `M` (bit 0): no MMU, as [`cpu`] says.
@@ -1761,7 +1769,7 @@ mod a64 {
     /// * `EnIA`, `EnIB`, `EnDA`, `EnDB`: pointer authentication is off, and
     ///   [`HWCAP`] does not advertise it. The `HINT`-space forms a compiler
     ///   emits unconditionally are `NOP`s then.
-    const USER_SCTLR: u64 = sctlr::DZE | sctlr::UCT | sctlr::UCI;
+    const USER_SCTLR: u64 = sctlr::DZE | sctlr::UCT | sctlr::UCI | sctlr::SA0;
 
     impl Thread for A64 {
         fn core(&self) -> Arc<dyn ExitingCore> {
@@ -2015,6 +2023,14 @@ mod a64 {
         let mut held = [0u8; 8];
         mem.read_bytes(TEST_DATA + 0x81, &mut held).unwrap();
         assert_eq!(u64::from_le_bytes(held), TEST_DATA);
+
+        // `SA0` is the one alignment check a process does get, and it is
+        // the stack pointer's alone: `sub sp, sp, #8` then `ldr x0, [sp]`
+        // is an SP alignment fault, exception class 0x26.
+        let (_mem, cpu) = boot(&[0xd100_23ff, 0xf940_03e0]);
+        let exit = first_exit(&cpu);
+        assert_eq!(exit.reason, ExitReason::FAULT, "{exit:#x?}");
+        assert_eq!((exit.pc, ec(&exit)), (TEST_CODE + 4, 0x26));
 
         // `UMA` clear, acted on: `msr daifset, #2` (`op1` 3, `CRn` 4,
         // `op2` 6) is trapped — exception class 0x18, "trapped MSR, MRS or
