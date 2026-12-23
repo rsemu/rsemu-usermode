@@ -10,6 +10,14 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.2.8](https://github.com/rsemu/rsemu-usermode/compare/v0.2.7...v0.2.8) - 2026-12-23
+
+### Other
+
+- *(usermode)* describe the counter enable and the exits for EL0 exceptions
+- *(usermode)* pin an AArch32 BKPT under the user mask as a debug-event fault
+- *(usermode)* enter an AArch64 process with the virtual counter open and classify its EL0 traps
+- require rsemu-cpu-arm 0.4.18 and rsemu-cpu-x86 0.4.9
 ## [0.2.7](https://github.com/rsemu/rsemu-usermode/compare/v0.2.6...v0.2.7) - 2026-12-23
 
 ### Other
