@@ -652,6 +652,16 @@ impl UserMemory {
     /// The break is per **range**, not per page — see the module docs for why,
     /// and for what it would take to change.
     ///
+    /// **Translation tables kept in the map are shared too.** A consumer that
+    /// runs x86 long mode puts identity page tables in this map, because the
+    /// mode cannot be entered without any. After a duplicate they are
+    /// read-only underneath like every other range, and a table walk that
+    /// needs to set an accessed or dirty bit is refused: the fault names the
+    /// address being translated, not the table, so
+    /// [`resolve_write_fault`](UserMemory::resolve_write_fault) has nothing to
+    /// resolve. Build such tables with both bits already set, so that a walk
+    /// never writes.
+    ///
     /// Two maps, two locks at the same rank, so this is deliberately **two
     /// phases**: the parent's ranges are marked shared and reprotected under
     /// the parent's lock, which is then released before the child's is taken.

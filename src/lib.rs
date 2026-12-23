@@ -198,6 +198,97 @@
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! # Watching what the guest loads and stores
+//!
+//! A reverse-engineering host wants an ordered log of every store into a few
+//! buffers; one that hunts self-modifying code wants every stored byte. Both
+//! are an [`AccessWatch`](rsemu_core::exec::observe::AccessWatch) attached to
+//! the *core* — [`ExitingCore::set_access_watch`] — and nothing here needs to
+//! know: the map is the same map, and the loop gains one arm at most.
+//!
+//! ```no_run
+//! use alloc::sync::Arc;
+//! # extern crate alloc;
+//! use rsemu_core::exec::observe::{AccessKinds, AccessLog, AccessWatch, WatchSet};
+//! use rsemu_core::exec::{ExitMask, ExitReason, ExitingCore};
+//! use rsemu_usermode::{GuestClock, PAGE_SIZE, Prot, ThreadSet, UserMemory};
+//!
+//! # fn demo(core: Arc<dyn ExitingCore>) -> rsemu_core::Result<()> {
+//! let mem = Arc::new(UserMemory::new(32));
+//! let buffer = mem.map(PAGE_SIZE, Prot::RW, "codec output")?;
+//!
+//! // Every store into the buffer, in order. `AccessWatch::everything` is the
+//! // always-on form: every store anywhere, the stack's included.
+//! let log = Arc::new(AccessLog::new());
+//! let mut armed = WatchSet::new();
+//! armed.watch(AccessKinds::STORE, buffer..buffer + PAGE_SIZE);
+//! if !core.set_access_watch(Some(AccessWatch::new(armed, log.clone()))) {
+//!     // This core reports nothing: ask `core.observable_accesses()` first.
+//! }
+//!
+//! core.set_exit_mask(ExitMask::USER);
+//! let threads = ThreadSet::new(Arc::new(GuestClock::new()));
+//! threads.insert(core.clone());
+//! while let Some(stop) = threads.run_next() {
+//!     match stop.exit {
+//!         Some(exit) if exit.reason == ExitReason::SYSCALL => { /* service it */ }
+//!         Some(exit) if exit.reason == ExitReason::FAULT => {
+//!             // Map the page, or break the sharing, and restart the
+//!             // instruction. The store is logged when it lands, once.
+//!             core.set_pc(exit.pc);
+//!         }
+//!         Some(exit) if exit.reason == ExitReason::WATCH => {
+//!             // An observer of your own answered `Verdict::Stop`: the
+//!             // instruction at `exit.pc` is complete and its record is in.
+//!         }
+//!         _ => {} // the quantum ended; go round again
+//!     }
+//!     for store in log.take() {
+//!         let _ = (store.pc(), store.address(), store.width(), store.bytes());
+//!     }
+//! }
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! What a record means over a [`UserMemory`], each point held by
+//! `tests/access_watch.rs` on x86 in 16-bit protected mode, 32-bit protected
+//! mode and long mode, and on A64:
+//!
+//! * **The address is the one the map uses.** On x86 that is the *linear*
+//!   address, segment base included: a 16-bit task's `DS:0100h` is armed, and
+//!   reported, at its segment's base plus `0x100`, which is also where
+//!   [`UserMemory::read_bytes`] finds it. `pc` is the offset in `CS`, as
+//!   [`Exit::pc`](rsemu_core::exec::Exit::pc) is. On A64 both are virtual
+//!   addresses.
+//! * **`physical()` is `Some` of that same address.** A level-3 guest has no
+//!   translation of its own — the MMU is off, or the tables are the identity
+//!   ones long mode cannot run without — so it tells a consumer nothing new.
+//!   Which mapping the bytes are in is [`UserMemory::mapping_at`]'s answer.
+//! * **Only the guest's accesses are reported.** What the host does through
+//!   [`UserMemory`] for a system call — [`read_bytes`](UserMemory::read_bytes),
+//!   [`write_bytes`](UserMemory::write_bytes) — is not a record; a host that
+//!   wants `read(2)`'s bytes in its store log adds them itself.
+//! * **A store that faults is reported when it has happened.** A store into a
+//!   page that is not mapped, is read-only, or is still shared after
+//!   [`UserMemory::duplicate`] leaves as [`ExitReason::FAULT`] with no
+//!   record; restarted after the host has resolved it, it is reported once.
+//!   The exception is A64's own: a store that crosses a page boundary and
+//!   faults on the far side has already written the near bytes, and reports
+//!   them as a narrower record first.
+//! * **A stop is an exit like the others.** An observer that answers
+//!   [`Verdict::Stop`](rsemu_core::exec::observe::Verdict::Stop) gets
+//!   [`ExitReason::WATCH`] out of [`ThreadSet::run_next`], whatever the exit
+//!   mask says, after the instruction that stored and before the next
+//!   system call — and never for the attempt that faulted.
+//! * **The watch belongs to a core.** A new guest thread is a new core and
+//!   needs the watch attached to it; hand every core the same observer for
+//!   one log across threads.
+//!
+//! [`ExitingCore::set_access_watch`]: rsemu_core::exec::ExitingCore::set_access_watch
+//! [`ExitReason::FAULT`]: rsemu_core::exec::ExitReason::FAULT
+//! [`ExitReason::WATCH`]: rsemu_core::exec::ExitReason::WATCH
 
 #![cfg_attr(not(feature = "std"), no_std)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
