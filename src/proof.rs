@@ -1118,6 +1118,14 @@ trait Thread: Send + Sync + ::core::fmt::Debug {
     /// Where the guest will resume.
     fn pc(&self) -> u64;
 
+    /// What a `FAULT` exit with no access behind it was, when the
+    /// architecture can say more than *"an instruction this core does not
+    /// implement"*: a trap the unprivileged state asked for, a breakpoint.
+    /// `None` for an encoding the core declined.
+    fn refusal(&self, _exit: &rsemu_core::exec::Exit) -> Option<String> {
+        None
+    }
+
     /// A second thread of the same process: this thread's registers exactly,
     /// on a new stack, with **zero** where the call's result goes.
     ///
@@ -1575,12 +1583,13 @@ mod riscv {
 /// syscall table, and the only difference is five register numbers.
 #[cfg(feature = "cpu-arm-a64")]
 mod a64 {
+    use alloc::string::String;
     use alloc::sync::Arc;
     use alloc::vec::Vec;
 
-    use rsemu_core::exec::{ExitMask, ExitingCore};
+    use rsemu_core::exec::{Access, Exit, ExitMask, ExitingCore};
     use rsemu_core::space::AddressSpace;
-    use rsemu_cpu_arm::a64::sysreg::{El, sctlr};
+    use rsemu_cpu_arm::a64::sysreg::{El, cntkctl, ec, sctlr};
     use rsemu_cpu_arm::a64::{Config, Cpu};
 
     use super::{Abi, Arch, Asm, Class, Elf, Endian, Reservation, Thread, UserMemory, le32};
@@ -1707,18 +1716,22 @@ mod a64 {
     ///
     /// * **[`USER_SCTLR`]** for the rest of `SCTLR_EL1`: the instructions and
     ///   registers the architecture leaves to EL1 to hand to EL0, handed over.
+    /// * **[`USER_CNTKCTL`]** for `CNTKCTL_EL1`, and a counter rate on the
+    ///   part ([`COUNTER_HZ`]): the virtual counter and its frequency, which
+    ///   is the clock a process reads without making a system call.
     ///
     /// The *part* is a parameter because a level-3 process is entitled to be
     /// run on more than one: [`ARCH`] is a [`Config::cortex_a53`] and
     /// [`ARCH_LSE`] a [`Config::neoverse_n1`], and the pair is what turns
     /// `AT_HWCAP` from a number a test asserts into a number a guest acts on.
     fn cpu(space: &Arc<AddressSpace>, config: Config) -> Arc<Cpu> {
-        let cpu = Arc::new(Cpu::new(config));
+        let cpu = Arc::new(Cpu::new(config.with_counter(COUNTER_HZ, COUNTER_DIV)));
         cpu.attach_space(Arc::clone(space));
         let mut regs = cpu.sysregs();
         regs.el = El::El0;
         regs.cpacr = 0b11 << 20;
         regs.sctlr = USER_SCTLR;
+        regs.cntkctl = USER_CNTKCTL;
         regs.daif = 0;
         cpu.set_sysregs(regs);
         cpu.set_exit_mask(ExitMask::USER);
@@ -1765,11 +1778,139 @@ mod a64 {
     ///   mask interrupts.
     /// * `nTWI` (bit 16): a `WFI` at EL0 that would wait is trapped rather
     ///   than parking a thread on an interrupt level 3 has no device to
-    ///   raise. No process executes one.
+    ///   raise. The trap is a `FAULT` exit at the instruction, exception
+    ///   class 0x01, and [`answer`] says what a consumer does with it.
     /// * `EnIA`, `EnIB`, `EnDA`, `EnDB`: pointer authentication is off, and
     ///   [`HWCAP`] does not advertise it. The `HINT`-space forms a compiler
     ///   emits unconditionally are `NOP`s then.
     const USER_SCTLR: u64 = sctlr::DZE | sctlr::UCT | sctlr::UCI | sctlr::SA0;
+
+    /// `CNTKCTL_EL1` as a process finds it: the virtual counter open to EL0,
+    /// and with it the counter frequency.
+    ///
+    /// DDI 0487 D11.2 "The AArch64 view of the Generic Timer" and the
+    /// `CNTKCTL_EL1` register description: an EL0 read of `CNTVCT_EL0` is
+    /// trapped to EL1 unless `EL0VCTEN` (bit 1) is set, one of `CNTPCT_EL0`
+    /// unless `EL0PCTEN` (bit 0) is, and one of `CNTFRQ_EL0` only when
+    /// **both** are clear. The register resets to zero, so a core nobody
+    /// configured traps all three with exception class 0x18 — and a C
+    /// library's `clock_gettime`, which on AArch64 Linux is a vDSO routine
+    /// that reads `CNTVCT_EL0` and scales it, would be a fault on its first
+    /// call. Level 3 has no vDSO of its own, but a statically linked program
+    /// that times itself with `mrs x0, cntvct_el0` is ordinary.
+    ///
+    /// * **`EL0VCTEN` set**: `MRS CNTVCT_EL0` and `MRS CNTFRQ_EL0` read at
+    ///   EL0. This is the pair a Linux process has.
+    /// * **`EL0PCTEN` clear**: `MRS CNTPCT_EL0` stays trapped. The virtual
+    ///   counter is the one an operating system hands to processes — it is
+    ///   the physical one less an offset a hypervisor owns, so it is the
+    ///   count that stays meaningful under virtualisation — and Linux does
+    ///   not open the physical counter beside it. A guest that reads it
+    ///   anyway gets the same `FAULT` exit, which [`answer`] calls `SIGILL`.
+    /// * **`EL0VTEN` and `EL0PTEN` clear**: the timer *control* registers
+    ///   (`CNTV_CTL_EL0`, `CNTV_CVAL_EL0`, …) are the kernel's. A process
+    ///   that could program a timer would be raising an interrupt level 3
+    ///   has nobody to take.
+    const USER_CNTKCTL: u64 = cntkctl::EL0VCTEN;
+
+    /// What `CNTFRQ_EL0` reads: the rate of the [`GuestClock`](crate::GuestClock)
+    /// a level-3 run keeps, one count per tick.
+    ///
+    /// The count itself is **not** a host clock. It is the core's own tick
+    /// counter — one tick per bus access — divided by [`COUNTER_DIV`], so
+    /// `CNTVCT_EL0` is a function of what the thread has executed and a
+    /// replayed run reads the same numbers. Nothing is journalled, for the
+    /// reason [`clock`](crate::clock) gives: there is nothing
+    /// non-deterministic left to record.
+    ///
+    /// Two limits a consumer should know, both the core's:
+    ///
+    /// * `CNTFRQ_EL0` is a 32-bit field, so the reported rate is below
+    ///   4.3 GHz; [`DEFAULT_HZ`](crate::DEFAULT_HZ) fits.
+    /// * The count is **per core**, and a level-3 thread is a core
+    ///   ([`Thread::spawn`]). A second thread's counter starts at zero and
+    ///   advances only while that thread runs, so `CNTVCT_EL0` is monotonic
+    ///   within a thread and is not one clock across threads, nor the
+    ///   process-wide [`GuestClock`](crate::GuestClock). The A64 core has no
+    ///   counterpart yet of the x86 core's `attach_tsc`, which is what would
+    ///   close that; `gettime` through the syscall is the coherent clock
+    ///   until it does.
+    const COUNTER_HZ: u64 = crate::DEFAULT_HZ;
+
+    /// Core ticks per count: one, so the counter and a single-threaded
+    /// process's [`GuestClock`](crate::GuestClock) are the same number.
+    const COUNTER_DIV: u64 = 1;
+
+    /// What a consumer does with a `FAULT` exit that is not a memory fault.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Answer {
+        /// `SIGILL`: an instruction the process may not execute.
+        Ill,
+        /// `SIGTRAP`: a breakpoint instruction nobody was debugging.
+        Trap,
+        /// `SIGBUS`: a misaligned stack pointer or program counter.
+        Bus,
+        /// `SIGSEGV`: an access the map refused. The host may instead map
+        /// the page and restart the instruction; that is its policy.
+        Segv,
+        /// Not a signal: resume at the next instruction.
+        StepOver,
+    }
+
+    impl Answer {
+        /// The name a diagnostic prints.
+        const fn name(self) -> &'static str {
+            match self {
+                Answer::Ill => "SIGILL",
+                Answer::Trap => "SIGTRAP",
+                Answer::Bus => "SIGBUS",
+                Answer::Segv => "SIGSEGV",
+                Answer::StepOver => "no signal",
+            }
+        }
+    }
+
+    /// Classify a `FAULT` exit the way a kernel classifies the exception it
+    /// stands for.
+    ///
+    /// The exit's detail is `ESR_EL1` without the `IL` bit: the exception
+    /// class in bits 31:26 and the syndrome below it (DDI 0487 D13.2.37,
+    /// `ESR_EL1`). The core hands a consumer that takes faults **every**
+    /// synchronous exception EL0 can raise, because there is no EL1 here for
+    /// one to vector into, and `exit.pc` is the instruction that raised it —
+    /// so a handler that emulates can read the encoding there and resume at
+    /// `exit.pc + 4`.
+    ///
+    /// * **0x00**, unknown reason: an encoding the part does not implement.
+    ///   `SIGILL`.
+    /// * **0x01**, a trapped `WFI`: `SCTLR_EL1.nTWI` is clear
+    ///   ([`USER_SCTLR`]). The instruction is a hint that the processor may
+    ///   idle until an interrupt, and the architecture lets it complete at
+    ///   any time, so stepping over it is always a correct emulation; a
+    ///   scheduler-aware host yields the thread first. A stricter host is
+    ///   free to say `SIGILL` instead — that is why this is a table in the
+    ///   consumer and not a decision in the core.
+    /// * **0x18**, a trapped `MRS`, `MSR` or system instruction: something
+    ///   [`USER_SCTLR`] or [`USER_CNTKCTL`] did not open. The syndrome names
+    ///   the register and the destination, which is what a kernel that
+    ///   emulates the read needs; one that does not sends `SIGILL`.
+    /// * **0x22** and **0x26**, a misaligned PC or SP: `SIGBUS`.
+    /// * **0x3c**, `BRK`: `SIGTRAP`, with the 16-bit immediate in the
+    ///   syndrome. A mask that names `BREAKPOINT` gets that exit instead.
+    /// * **0x20**/**0x21**/**0x24**/**0x25**, the aborts: `SIGSEGV`, unless
+    ///   the host resolves the fault.
+    fn answer(exit: &Exit) -> Answer {
+        match exit.detail >> 26 {
+            ec::WF => Answer::StepOver,
+            ec::BRK64 => Answer::Trap,
+            ec::PC_ALIGN | ec::SP_ALIGN => Answer::Bus,
+            ec::IABT_LOWER | ec::IABT_SAME | ec::DABT_LOWER | ec::DABT_SAME => Answer::Segv,
+            // `UNKNOWN`, `SYSREG`, a failed pointer authentication, and any
+            // class added later: refusing is the safe reading of an
+            // exception nobody here has a handler for.
+            _ => Answer::Ill,
+        }
+    }
 
     impl Thread for A64 {
         fn core(&self) -> Arc<dyn ExitingCore> {
@@ -1800,6 +1941,20 @@ mod a64 {
 
         fn pc(&self) -> u64 {
             self.cpu.pc()
+        }
+
+        fn refusal(&self, exit: &Exit) -> Option<String> {
+            let class = exit.detail >> 26;
+            // An unknown-reason exception is an encoding the part lacks, and
+            // the generic report already prints the encoding.
+            if exit.access != Access::None || class == ec::UNKNOWN {
+                return None;
+            }
+            Some(alloc::format!(
+                "raised exception class {class:#x} (syndrome {:#x}), which a kernel answers with {}",
+                exit.detail & ((1 << 25) - 1),
+                answer(exit).name()
+            ))
         }
 
         fn spawn(&self, sp: u64) -> Arc<dyn Thread> {
@@ -2071,6 +2226,267 @@ mod a64 {
             mem.read_bytes(TEST_DATA + 0x140, &mut held).unwrap();
             assert_eq!(held, [0xa5; 0x40], "{word:#x}");
         }
+    }
+
+    /// `mrs xt, cntfrq_el0` — `op0` 3, `op1` 3, `CRn` 14, `CRm` 0, `op2` 0
+    /// (DDI 0487 D13.8, the Generic Timer registers).
+    const fn mrs_cntfrq(rt: u32) -> u32 {
+        0xd53b_e000 | rt
+    }
+    /// `mrs xt, cntpct_el0` — the same with `op2` 1.
+    const fn mrs_cntpct(rt: u32) -> u32 {
+        0xd53b_e020 | rt
+    }
+    /// `mrs xt, cntvct_el0` — the same with `op2` 2.
+    const fn mrs_cntvct(rt: u32) -> u32 {
+        0xd53b_e040 | rt
+    }
+    /// `nop`.
+    const NOP_WORD: u32 = 0xd503_201f;
+    /// `wfi` — `HINT #3` (DDI 0487 C6.2).
+    const WFI: u32 = 0xd503_207f;
+    /// `brk #imm16` (DDI 0487 C6.2): `1101 0100 001 imm16 000 00`.
+    const fn brk(imm: u32) -> u32 {
+        0xd420_0000 | (imm << 5)
+    }
+
+    /// The syndrome of a trapped `MRS` of an EL0 timer register into `xt`:
+    /// DDI 0487's "ISS encoding for an exception from MSR, MRS, or System
+    /// instruction execution in AArch64 state" — `Op0` at 21:20, `Op2` at
+    /// 19:17, `Op1` at 16:14, `CRn` at 13:10, `Rt` at 9:5, `CRm` at 4:1 and
+    /// the direction, 1 for a read, at bit 0.
+    const fn timer_read_iss(op2: u64, rt: u64) -> u64 {
+        (3 << 20) | (op2 << 17) | (3 << 14) | (14 << 10) | (rt << 5) | 1
+    }
+
+    /// The counter reads the tests below make: the frequency into `x0`, then
+    /// the virtual count three times with work between the last two.
+    const COUNTER_READS: [u32; 8] = [
+        mrs_cntfrq(0),  // 00: mrs x0, cntfrq_el0
+        mrs_cntvct(1),  // 04: mrs x1, cntvct_el0
+        mrs_cntvct(2),  // 08: mrs x2, cntvct_el0
+        X9_IN_BLOCK[0], // 0c: mov x9, #0x10000000
+        0xf940_012a,    // 10: ldr x10, [x9]
+        0xf900_012a,    // 14: str x10, [x9]
+        mrs_cntvct(3),  // 18: mrs x3, cntvct_el0
+        SVC_WORD,       // 1c: svc #0
+    ];
+
+    #[test]
+    fn a_process_reads_the_virtual_counter_and_its_frequency() {
+        use rsemu_core::exec::ExitReason;
+
+        let (_mem, cpu) = boot(&COUNTER_READS);
+        assert_eq!(cpu.sysregs().cntkctl, cntkctl::EL0VCTEN);
+        let exit = first_exit(&cpu);
+        assert_eq!(exit.reason, ExitReason::SYSCALL, "{exit:#x?}");
+        assert_eq!(exit.pc, TEST_CODE + 0x1c);
+
+        // The frequency is the guest clock's, so a guest that divides a
+        // count by it gets seconds of virtual time.
+        assert_eq!(cpu.x(0), COUNTER_HZ);
+        assert_eq!(cpu.x(0), crate::DEFAULT_HZ);
+
+        // Monotonic, and advancing with what was executed: one tick for the
+        // fetch between the first two reads, and the fetches, the load and
+        // the store between the last two.
+        let (a, b, c) = (cpu.x(1), cpu.x(2), cpu.x(3));
+        assert!(a < b && b < c, "{a} {b} {c}");
+        assert_eq!(b - a, 1);
+        assert_eq!(c - b, 6);
+        // It is the core's tick counter and nothing else.
+        assert!(c < cpu.cycles());
+        assert_eq!(cpu.counter(), cpu.cycles() / COUNTER_DIV);
+    }
+
+    /// The counter is a function of the program: the same guest reads the
+    /// same counts however the host slices its run, which is what keeps a
+    /// replay identical without journalling a clock read.
+    #[test]
+    fn the_counter_does_not_depend_on_how_the_run_is_sliced() {
+        use rsemu_core::exec::ExitReason;
+
+        use crate::{GuestClock, ThreadSet};
+
+        let run = |quantum: u64| {
+            let (_mem, cpu) = boot(&COUNTER_READS);
+            let clock = Arc::new(GuestClock::new());
+            let threads = ThreadSet::new(Arc::clone(&clock));
+            threads.set_quantum(quantum);
+            threads.insert(Arc::clone(&cpu) as Arc<dyn ExitingCore>);
+            let exit = loop {
+                let stop = threads.run_next().expect("the guest is runnable");
+                if let Some(exit) = stop.exit {
+                    break exit;
+                }
+            };
+            assert_eq!(exit.reason, ExitReason::SYSCALL, "{exit:#x?}");
+            // With one thread the counter and the run's clock agree: the
+            // last read is behind the clock by the `svc` fetch alone.
+            assert_eq!(clock.ticks(), cpu.cycles());
+            ([cpu.x(0), cpu.x(1), cpu.x(2), cpu.x(3)], clock.ticks())
+        };
+
+        let whole = run(1_000_000);
+        for quantum in [1, 2, 3, 7] {
+            assert_eq!(run(quantum), whole, "a quantum of {quantum}");
+        }
+        assert_eq!(run(1_000_000), whole);
+    }
+
+    /// What [`USER_CNTKCTL`] is for, shown by taking it away, and what it
+    /// leaves closed.
+    #[test]
+    fn the_counter_is_a_trap_where_cntkctl_does_not_open_it() {
+        use rsemu_core::exec::ExitReason;
+
+        let run = |kctl: u64, word: u32| {
+            let (_mem, cpu) = boot(&[NOP_WORD, word, SVC_WORD]);
+            let mut regs = cpu.sysregs();
+            regs.cntkctl = kctl;
+            cpu.set_sysregs(regs);
+            cpu.set_x(5, 0x5a5a);
+            let exit = first_exit(&cpu);
+            (cpu, exit)
+        };
+        let trapped = |kctl: u64, word: u32, op2: u64| {
+            let (cpu, exit) = run(kctl, word);
+            assert_eq!(exit.reason, ExitReason::FAULT, "{word:#x}: {exit:#x?}");
+            assert_eq!(exit.access, Access::None, "{word:#x}");
+            // At the instruction, which has not executed: the destination
+            // is untouched and the syndrome names the register and `x5`.
+            assert_eq!((exit.pc, cpu.pc()), (TEST_CODE + 4, TEST_CODE + 4));
+            assert_eq!(
+                exit.detail,
+                (ec::SYSREG << 26) | timer_read_iss(op2, 5),
+                "{word:#x}"
+            );
+            assert_eq!(cpu.x(5), 0x5a5a, "{word:#x}");
+            assert_eq!(answer(&exit), Answer::Ill);
+        };
+        let read = |kctl: u64, word: u32| {
+            let (cpu, exit) = run(kctl, word);
+            assert_eq!(exit.reason, ExitReason::SYSCALL, "{word:#x}: {exit:#x?}");
+            cpu.x(5)
+        };
+
+        // The register as the core resets it: nothing is open.
+        trapped(0, mrs_cntfrq(5), 0);
+        trapped(0, mrs_cntpct(5), 1);
+        trapped(0, mrs_cntvct(5), 2);
+
+        // As a process finds it: the virtual counter and the frequency read,
+        // the physical counter is still the kernel's.
+        assert_eq!(read(USER_CNTKCTL, mrs_cntfrq(5)), COUNTER_HZ);
+        // Two ticks in: the `nop`'s fetch and the read's own.
+        assert_eq!(read(USER_CNTKCTL, mrs_cntvct(5)), 2);
+        trapped(USER_CNTKCTL, mrs_cntpct(5), 1);
+
+        // The other bit alone is the mirror image, and opens the frequency
+        // too: `CNTFRQ_EL0` traps only when both are clear.
+        assert_eq!(read(cntkctl::EL0PCTEN, mrs_cntfrq(5)), COUNTER_HZ);
+        assert_eq!(read(cntkctl::EL0PCTEN, mrs_cntpct(5)), 2);
+        trapped(cntkctl::EL0PCTEN, mrs_cntvct(5), 2);
+    }
+
+    /// `WFI` and `BRK` at EL0 leave the core as faults at the instruction,
+    /// seen here the way a consumer sees them — out of
+    /// [`ThreadSet::run_next`](crate::ThreadSet::run_next) — and resumed the
+    /// way a consumer that emulates resumes them.
+    #[test]
+    fn a_wfi_and_a_brk_are_faults_at_the_instruction() {
+        use rsemu_core::exec::ExitReason;
+
+        use crate::{GuestClock, ThreadSet};
+
+        let (_mem, cpu) = boot(&[
+            NOP_WORD,    // 00: nop
+            WFI,         // 04: wfi
+            0xd280_0540, // 08: mov x0, #42
+            brk(0x3e8),  // 0c: brk #0x3e8
+            SVC_WORD,    // 10: svc #0
+        ]);
+        let threads = ThreadSet::new(Arc::new(GuestClock::new()));
+        threads.insert(Arc::clone(&cpu) as Arc<dyn ExitingCore>);
+        let next = || loop {
+            let stop = threads.run_next().expect("the guest is runnable");
+            if let Some(exit) = stop.exit {
+                break exit;
+            }
+        };
+
+        // `WFI` with `nTWI` clear: exception class 0x01, and the syndrome
+        // `AArch64.WFxTrap` builds — `CV` set, `COND` 0b1110, `TI` 0 for
+        // `WFI` rather than `WFE`.
+        let exit = next();
+        assert_eq!(exit.reason, ExitReason::FAULT, "{exit:#x?}");
+        assert_eq!(exit.access, Access::None);
+        assert_eq!((exit.pc, exit.len), (TEST_CODE + 4, 4));
+        assert_eq!(cpu.pc(), TEST_CODE + 4, "the core is at the instruction");
+        assert_eq!(exit.detail, (ec::WF << 26) | (1 << 24) | (0b1110 << 20));
+        assert!(!cpu.is_waiting(), "the thread is not parked");
+        assert_eq!(answer(&exit), Answer::StepOver);
+        cpu.set_pc(exit.pc + 4);
+
+        // `BRK` with nobody debugging: exception class 0x3c and the
+        // immediate, which is how a kernel tells one `brk` from another.
+        let exit = next();
+        assert_eq!(exit.reason, ExitReason::FAULT, "{exit:#x?}");
+        assert_eq!(exit.access, Access::None);
+        assert_eq!((exit.pc, exit.len), (TEST_CODE + 0xc, 4));
+        assert_eq!(cpu.pc(), TEST_CODE + 0xc);
+        assert_eq!(exit.detail, (ec::BRK64 << 26) | 0x3e8);
+        assert_eq!(answer(&exit), Answer::Trap);
+        assert_eq!(cpu.x(0), 42, "everything before it ran");
+        cpu.set_pc(exit.pc + 4);
+
+        // Stepped over twice, the guest reaches its system call.
+        let exit = next();
+        assert_eq!(exit.reason, ExitReason::SYSCALL, "{exit:#x?}");
+        assert_eq!(exit.pc, TEST_CODE + 0x10);
+
+        // A consumer that is a debugger names `BREAKPOINT` and gets that
+        // exit for the same instruction instead.
+        let (_mem, cpu) = boot(&[brk(7)]);
+        cpu.set_exit_mask(ExitMask::USER.with(ExitReason::BREAKPOINT));
+        let exit = first_exit(&cpu);
+        assert_eq!(exit.reason, ExitReason::BREAKPOINT, "{exit:#x?}");
+        assert_eq!(exit.pc, TEST_CODE);
+    }
+
+    /// The report [`run`](super::run) prints for these says which exception
+    /// it was, and keeps its older wording for an encoding the part lacks.
+    #[test]
+    fn a_refused_instruction_is_reported_by_exception_class() {
+        let said = |code: &[u32]| {
+            let (mem, _) = boot(code);
+            let thread = start(&mem, TEST_CODE, TEST_DATA + 0x800);
+            let core = thread.core();
+            let exit = (0..1_000)
+                .find_map(|_| core.run_to_exit(rsemu_core::sched::Budget::of(1_000)).exit)
+                .expect("the guest leaves the core");
+            thread.refusal(&exit)
+        };
+
+        let wfi = said(&[WFI]).expect("a trapped WFI is not an unknown encoding");
+        assert!(
+            wfi.contains("class 0x1 ") && wfi.contains("no signal"),
+            "{wfi}"
+        );
+        let brk = said(&[brk(1)]).expect("nor is a BRK");
+        assert!(
+            brk.contains("class 0x3c") && brk.contains("SIGTRAP"),
+            "{brk}"
+        );
+        let cnt = said(&[mrs_cntpct(0)]).expect("nor is a trapped MRS");
+        assert!(
+            cnt.contains("class 0x18") && cnt.contains("SIGILL"),
+            "{cnt}"
+        );
+        // `casal x0, x1, [x9]` needs `FEAT_LSE`, which a Cortex-A53 lacks.
+        assert_eq!(said(&[0xc8e0_fd21]), None);
+        // A memory fault has an access and is reported as one.
+        assert_eq!(said(&[0xf940_0000]), None);
     }
 }
 
@@ -4517,7 +4933,13 @@ fn run(
                 // CPU maintainer can act on and a bare address three of us
                 // then disassemble by hand — which is exactly what running
                 // third-party programs turned into until this line existed.
-                let what = if exit.access == Access::None {
+                let refusal = kernel
+                    .tasks
+                    .get(&stop.thread)
+                    .and_then(|task| task.thread.refusal(&exit));
+                let what = if let Some(refusal) = refusal {
+                    format!("{refusal}, {}", kernel.encoding_at(exit.pc))
+                } else if exit.access == Access::None {
                     format!(
                         "executed an instruction this core does not implement, {}",
                         kernel.encoding_at(exit.pc)

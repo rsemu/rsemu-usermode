@@ -1017,7 +1017,7 @@ mod x86 {
 mod a64 {
     use super::*;
 
-    use rsemu_cpu_arm::a64::sysreg::{El, sctlr};
+    use rsemu_cpu_arm::a64::sysreg::{El, cntkctl, sctlr};
     use rsemu_cpu_arm::a64::{Config, Cpu};
 
     const CODE: u64 = 0x0040_0000;
@@ -1027,8 +1027,9 @@ mod a64 {
     /// `SCTLR_EL1` enables a process relies on set — `DZE` for `DC ZVA`,
     /// `UCT` for `CTR_EL0`, `UCI` for the cache maintenance instructions
     /// (DDI 0487 D1, "EL1 configurable controls") — and with `SA0`, the
-    /// stack pointer alignment check at EL0: what a level-3 host enters an
-    /// AArch64 process in.
+    /// stack pointer alignment check at EL0 — and with `CNTKCTL_EL1.EL0VCTEN`,
+    /// which opens the virtual counter and its frequency (DDI 0487 D11.2):
+    /// what a level-3 host enters an AArch64 process in.
     fn boot_with(code: &[u32]) -> World {
         let mem = Arc::new(UserMemory::new(48));
         let bytes: Vec<u8> = code.iter().flat_map(|word| word.to_le_bytes()).collect();
@@ -1040,6 +1041,7 @@ mod a64 {
         regs.el = El::El0;
         regs.cpacr = 0b11 << 20;
         regs.sctlr = sctlr::DZE | sctlr::UCT | sctlr::UCI | sctlr::SA0;
+        regs.cntkctl = cntkctl::EL0VCTEN;
         regs.daif = 0;
         cpu.set_sysregs(regs);
         cpu.set_exit_mask(ExitMask::USER);
